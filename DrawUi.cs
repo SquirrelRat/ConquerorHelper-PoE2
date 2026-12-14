@@ -268,7 +268,7 @@ public sealed class DrawUi(GameController game)
     // slots. Inside the panel matters: clicks below/outside the panel pass through to the
     // game map and dismiss the mission window underneath.
     public void DrawPlannerChips(Graphics gfx, ConquerorHelperSettings settings, string activeObjective, bool solving = false,
-        bool carrying = false, ReservePortrait[]? reserves = null)
+        bool carrying = false, ReservePortrait[]? reserves = null, RectangleF? avoid = null)
     {
         var window = game.IngameState.IngameUi.ConquerorsArmyWindow;
         if (window is not { IsVisible: true })
@@ -303,6 +303,10 @@ public sealed class DrawUi(GameController game)
 
         var tooltip = TooltipRect() ?? (carrying ? null : hovered is { } hr ? EstimatedTooltipRect(hr) : null);
 
+        // Anything under the tooltip card, or under the split dialog when one is open, stays clean.
+        bool Covered(RectangleF r) =>
+            (tooltip is { } t && Intersects(r, t)) || (avoid is { } a && Intersects(r, a));
+
         float x;
         float y;
         float rightEdge;
@@ -329,7 +333,7 @@ public sealed class DrawUi(GameController game)
         {
             var name = Solver.Objectives[i];
             var rect = new RectangleF(x, y, 150, 28);
-            if (tooltip is { } tr && Intersects(rect, tr))
+            if (Covered(rect))
             {
                 y += 34;
                 continue;
@@ -345,7 +349,7 @@ public sealed class DrawUi(GameController game)
             while (desc.Length > 4 && gfx.MeasureText(desc).X > avail)
                 desc = desc[..^1];
             var descRect = new RectangleF(rect.Right + 10, y, gfx.MeasureText(desc).X, 28);
-            if (tooltip is not { } trDesc || !Intersects(descRect, trDesc))
+            if (!Covered(descRect))
                 gfx.DrawText(desc, new Vector2(rect.Right + 10, y + 5), active ? settings.NextColor.Value : Color.Silver);
             y += 34;
         }
@@ -353,7 +357,7 @@ public sealed class DrawUi(GameController game)
         if (solving)
         {
             var updRect = new RectangleF(x, y + 2, gfx.MeasureText("Updating plan...").X, 20);
-            if (tooltip is not { } trUpd || !Intersects(updRect, trUpd))
+            if (!Covered(updRect))
                 gfx.DrawText("Updating plan...", new Vector2(x, y + 2), settings.NextColor.Value);
         }
         LastChips = chips.ToArray();
@@ -708,7 +712,8 @@ public sealed class DrawUi(GameController game)
         long changedAtTick)
     {
         // Carrying a squad: the game shows no troop card, so no overlay has to step aside for one.
-        DrawPlannerChips(gfx, settings, objective, solving, carrying: held != null, reserves);
+        // The split dialog, when open, is a modal over the roster: chips under it stay clean too.
+        DrawPlannerChips(gfx, settings, objective, solving, carrying: held != null, reserves, avoid: split?.Rect);
         // Stock lookups by troop key, built once per frame instead of a lambda scan per portrait.
         var stockDefs = new Dictionary<int, TroopDef>(info.Management.Stock.Length);
         var stockCounts = new Dictionary<int, int>(info.Management.Stock.Length);
@@ -750,6 +755,9 @@ public sealed class DrawUi(GameController game)
                 if (hovered is { } hr)
                     tooltip = EstimatedTooltipRect(hr);
             }
+
+            // The split dialog is modal over the roster: nothing of ours draws under it.
+            var splitRect = split?.Rect;
             var pulsePhase = (Environment.TickCount64 % 1400) / 1400f;
             var nextPending = pending.Count > 0 ? pending[0] : -1;
             // Each pending move gets its own colour, shared by its source and destination
@@ -781,7 +789,8 @@ public sealed class DrawUi(GameController game)
                 // Done slots fade back — darker plus a green wash over the whole portrait — so the
                 // eye lands on what still needs moving. Slots waiting on a move keep full colour.
                 if (correct && squad.Slot < armySlots.Length && (held != null || !Inside(armySlots[squad.Slot], mousePos))
-                    && (tooltip is not { } trDim || !Intersects(armySlots[squad.Slot], trDim)))
+                    && (tooltip is not { } trDim || !Intersects(armySlots[squad.Slot], trDim))
+                    && (splitRect is not { } sd0 || !Intersects(armySlots[squad.Slot], sd0)))
                 {
                     gfx.DrawBox(armySlots[squad.Slot], Color.FromArgb(105, Color.Black));
                     gfx.DrawBox(armySlots[squad.Slot], Color.FromArgb(48, Color.Lime));
@@ -843,7 +852,8 @@ public sealed class DrawUi(GameController game)
                 // The game's hover tooltip covers this slot (or its rect intersects the tooltip
                 // card covering neighbouring slots): suppress our overlay there. While carrying
                 // there is no card, and the cursor is on its way to the destination, so keep it.
-                if ((held == null && Inside(rect, mousePos)) || (tooltip is { } trSlot && Intersects(rect, trSlot)))
+                if ((held == null && Inside(rect, mousePos)) || (tooltip is { } trSlot && Intersects(rect, trSlot))
+                    || (splitRect is { } ss0 && Intersects(rect, ss0)))
                     continue;
                 var isPending = pending.Contains(i);
                 var pair = PairColor(i);
@@ -922,7 +932,9 @@ public sealed class DrawUi(GameController game)
                 if (clip is { } c && !Inside(c, portrait.Rect.Center))
                     continue;
                 // Game tooltip is covering this portrait (or its card overlaps it): don't draw underneath.
-                if ((held == null && Inside(portrait.Rect, mousePos)) || (tooltip is { } trRes && Intersects(portrait.Rect, trRes)))
+                // Same for the split dialog, which sits modally over the portrait being split.
+                if ((held == null && Inside(portrait.Rect, mousePos)) || (tooltip is { } trRes && Intersects(portrait.Rect, trRes))
+                    || (splitRect is { } ss1 && Intersects(portrait.Rect, ss1)))
                     continue;
                 // Reused across portraits: this used to build a list (and a closure) per portrait.
                 _matchScratch.Clear();
@@ -1021,7 +1033,7 @@ public sealed class DrawUi(GameController game)
                     if (Vector2.Distance(srcCentre, dstCentre) < 30f)
                         continue;
                     DrawFlowArrow(gfx, EdgeToward(src, dstCentre), EdgeToward(dstRect, srcCentre),
-                        PairColor(i), settings.Animations.Value && i == nextPending, 2f, tooltip);
+                        PairColor(i), settings.Animations.Value && i == nextPending, 2f, splitRect ?? tooltip);
                 }
             }
 
@@ -1035,7 +1047,9 @@ public sealed class DrawUi(GameController game)
                                ?? info.Management.Army.FirstOrDefault(a => a.Troop.Key == heldInfo.TroopKey)?.Troop.Name
                                ?? "";
                 var number = matchIdx >= 0 ? $"{chosenSlots[matchIdx] + 1}" : "";
-                if (matchIdx >= 0 && chosenSlots[matchIdx] >= 0 && chosenSlots[matchIdx] < armySlots.Length)
+                // While the split dialog is open it owns the screen (and the cursor is on its
+                // slider): no carry arrow or pill over it, the "Select N" prompt is the guidance.
+                if (split == null && matchIdx >= 0 && chosenSlots[matchIdx] >= 0 && chosenSlots[matchIdx] < armySlots.Length)
                 {
                     // Carried: the arrow leaves the cursor tile and marches into the destination slot.
                     var destRect = armySlots[chosenSlots[matchIdx]];
@@ -1045,7 +1059,8 @@ public sealed class DrawUi(GameController game)
                         PairColor(matchIdx), settings.Animations.Value, 3f, tooltip);
                 }
 
-                DrawCarryTile(gfx, settings, mouse, number, heldName);
+                if (split == null)
+                    DrawCarryTile(gfx, settings, mouse, number, heldName);
             }
 
             if (split is { } s && pending.Any(i => chosen[i].Troop.Key == s.TroopKey && chosen[i].Count <= s.Max))
