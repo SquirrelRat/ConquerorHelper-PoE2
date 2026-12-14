@@ -168,13 +168,7 @@ public sealed class DrawUi(GameController game)
         }
 
         DrawPanelTags(gfx, settings, info, plan, next?.Squad.Slot ?? -1, heldRow?.Squad.Slot ?? -1, panelRects, pulsePhase);
-        var screenWidth = game.Window.GetWindowRectangleTimeCache.Width;
-        if (screenWidth <= 0)
-            screenWidth = game.IngameState.IngameUi.Root.GetClientRectCache.Width;
-        var screenHeight = game.Window.GetWindowRectangleTimeCache.Height;
-        if (screenHeight <= 0)
-            screenHeight = 1080;
-        DrawObjectiveChips(gfx, settings, objective, screenWidth / 2f, Math.Max(62f, screenHeight - 150f));
+        DrawBattleChipsHere(gfx, settings, objective, panelRects);
         if (settings.ShowBreakdown.Value)
             DrawBreakdown(gfx, settings, info, plan, IsPlacedOk, IsPlaced);
 
@@ -187,7 +181,14 @@ public sealed class DrawUi(GameController game)
     private static readonly float ChipTotal = ChipWidths.Sum() + 8f * (ChipWidths.Length - 1);
 
     // The strategy selector on its own, for the battle view while a plan is still solving.
-    public void DrawBattleChips(Graphics gfx, ConquerorHelperSettings settings, string objective)
+    public void DrawBattleChips(Graphics gfx, ConquerorHelperSettings settings, string objective, RectangleF[]? panelRects = null) =>
+        DrawBattleChipsHere(gfx, settings, objective, panelRects);
+
+    // Battle chips stand vertically just right of the bottom-left unit panel, in the same stack
+    // style as the planner selector. Anchoring to the panel's own rects keeps them clear of the
+    // slots you click to place a squad (bottom-centre covered those) and of the Start Battle
+    // button in the middle of the bottom edge.
+    private void DrawBattleChipsHere(Graphics gfx, ConquerorHelperSettings settings, string objective, RectangleF[]? panelRects)
     {
         var screenWidth = game.Window.GetWindowRectangleTimeCache.Width;
         if (screenWidth <= 0)
@@ -195,7 +196,47 @@ public sealed class DrawUi(GameController game)
         var screenHeight = game.Window.GetWindowRectangleTimeCache.Height;
         if (screenHeight <= 0)
             screenHeight = 1080;
-        DrawObjectiveChips(gfx, settings, objective, screenWidth / 2f, Math.Max(62f, screenHeight - 150f));
+
+        var stackHeight = Solver.Objectives.Length * 28f + (Solver.Objectives.Length - 1) * 6f;
+        float left;
+        float top;
+        if (panelRects is { Length: > 0 })
+        {
+            left = panelRects.Max(r => r.Right) + 16f;
+            var panelTop = panelRects.Min(r => r.Top);
+            var panelBottom = panelRects.Max(r => r.Bottom);
+            top = panelTop + Math.Max(0f, (panelBottom - panelTop - stackHeight) / 2f);
+        }
+        else
+        {
+            left = screenWidth * 0.28f;
+            top = screenHeight * 0.79f;
+        }
+
+        left = Math.Clamp(left, 8f, Math.Max(8f, screenWidth - ChipWidths.Max() - 8f));
+        top = Math.Clamp(top, 62f, Math.Max(62f, screenHeight - stackHeight - 8f));
+        DrawObjectiveChipsVertical(gfx, settings, objective, left, top);
+    }
+
+    // Vertical stack of the strategy chips, left-aligned like the planner selector.
+    private void DrawObjectiveChipsVertical(Graphics gfx, ConquerorHelperSettings settings, string activeObjective, float left, float top)
+    {
+        const float h = 28f;
+        var chips = new List<(string, RectangleF)>(Solver.Objectives.Length);
+        var y = top;
+        for (var i = 0; i < Solver.Objectives.Length; i++)
+        {
+            var name = Solver.Objectives[i];
+            var rect = new RectangleF(left, y, ChipWidths[i], h);
+            chips.Add((name, rect));
+            var active = name == activeObjective;
+            gfx.DrawBox(rect, Color.FromArgb(210, Color.Black), 7f);
+            gfx.DrawFrame(rect, active ? settings.NextColor.Value : Color.DimGray, active ? 2 : 1);
+            gfx.DrawText(name, new Vector2(rect.Center.X, y + 5), active ? settings.NextColor.Value : Color.White, FontAlign.Center);
+            y += h + 6f;
+        }
+
+        LastChips = chips.ToArray();
     }
 
     // Clickable objective selector (rects cached in LastChips for the Tick click test).

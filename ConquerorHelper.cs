@@ -831,7 +831,7 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
                 {
                     // Still solving (or the army changed underneath the old plan): keep the
                     // strategy selector available instead of going dark for the whole solve.
-                    _ui.DrawBattleChips(Graphics, Settings, objective);
+                    _ui.DrawBattleChips(Graphics, Settings, objective, _reader.ReadBattlePanelRects());
                     chipsDrawn = true;
                 }
             }
