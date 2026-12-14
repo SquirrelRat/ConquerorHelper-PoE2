@@ -798,6 +798,42 @@ public sealed class DrawUi(GameController game)
 
             var clipRect = game.IngameState.IngameUi.ConquerorsArmyWindow?.ReserveList?.GetClientRectCache;
 
+            // Where a pending move's squad sits inside the army: an exact stack elsewhere (a move
+            // or swap), else a larger stack of the same troop that the move must be split out of.
+            // A split has no reserve portrait to point at, so exact-count matching alone left
+            // those moves with no line and nothing saying a split was needed.
+            SquadState? ArmySourceFor(int idx)
+            {
+                var dest = chosenSlots[idx];
+                if (dest < 0)
+                    return null;
+                SquadState? splitSrc = null;
+                foreach (var a in info.Management.Army)
+                {
+                    if (a.Troop.Key != chosen[idx].Troop.Key || a.Slot < 0 || a.Slot == dest || a.Slot >= armySlots.Length)
+                        continue;
+                    if (a.Count == chosen[idx].Count)
+                        return a;
+                    if (a.Count > chosen[idx].Count && (splitSrc == null || a.Count > splitSrc.Count))
+                        splitSrc = a;
+                }
+
+                return splitSrc;
+            }
+
+            // Destinations fed by splitting one army stack, grouped by that stack's slot, so the
+            // source gets one "split to ..." label however many parts it feeds.
+            var splitDestsBySource = new Dictionary<int, List<int>>();
+            foreach (var i in pending)
+            {
+                var srcSquad = ArmySourceFor(i);
+                if (srcSquad == null || srcSquad.Count <= chosen[i].Count)
+                    continue;
+                if (!splitDestsBySource.TryGetValue(srcSquad.Slot, out var dests))
+                    splitDestsBySource[srcSquad.Slot] = dests = [];
+                dests.Add(chosenSlots[i]);
+            }
+
             for (var i = 0; i < chosen.Length; i++)
             {
                 var slot = chosenSlots[i];
@@ -834,11 +870,16 @@ public sealed class DrawUi(GameController game)
                 gfx.DrawText($"{slot + 1}", new Vector2(tile.Center.X, tile.Y + 3), color, FontAlign.Center);
                 if (isPending)
                 {
+                    // Within-army source: an exact stack elsewhere, or a larger stack this move
+                    // must be split out of (its destination says where the part comes from).
+                    var src = ArmySourceFor(i);
+                    var isSplit = src != null && src.Count > chosen[i].Count;
                     if (chosen[i].Count < stockCounts.GetValueOrDefault(chosen[i].Troop.Key))
-                        gfx.DrawTextWithBackground($"{chosen[i].Count}", new Vector2(rect.Center.X, rect.Bottom - 26), color, FontAlign.Center, Color.FromArgb(180, Color.Black));
+                    {
+                        var destLabel = isSplit ? $"{chosen[i].Count} from {src!.Slot + 1}" : $"{chosen[i].Count}";
+                        gfx.DrawTextWithBackground(destLabel, new Vector2(rect.Center.X, rect.Bottom - 26), color, FontAlign.Center, Color.FromArgb(180, Color.Black));
+                    }
 
-                    // Within-army move: mark the source slot (top-right) with this destination's number in the pair colour.
-                    var src = info.Management.Army.FirstOrDefault(a => a.Troop.Key == chosen[i].Troop.Key && a.Count == chosen[i].Count && a.Slot >= 0 && a.Slot != slot && a.Slot < armySlots.Length);
                     if (src != null)
                     {
                         var srect = armySlots[src.Slot];
@@ -846,6 +887,17 @@ public sealed class DrawUi(GameController game)
                         gfx.DrawBox(stile, Color.FromArgb(210, Color.Black), 4f);
                         gfx.DrawFrame(stile, pair, 1);
                         gfx.DrawText($"{slot + 1}", new Vector2(stile.Center.X, stile.Y + 3), pair, FontAlign.Center);
+
+                        // Say the split out loud on the stack it comes from, once per source.
+                        if (isSplit && splitDestsBySource.TryGetValue(src.Slot, out var dests) && dests[0] == slot)
+                        {
+                            var label = dests.Count == 1
+                                ? $"split {chosen[i].Count} to {slot + 1}"
+                                : $"split to {string.Join(", ", dests.Select(d => d + 1))}";
+                            if (gfx.MeasureText(label).X > srect.Width - 12f)
+                                label = $"split to {slot + 1}";
+                            gfx.DrawTextWithBackground(label, new Vector2(srect.Center.X, srect.Bottom - 50), pair, FontAlign.Center, Color.FromArgb(180, Color.Black));
+                        }
                     }
                 }
 
@@ -913,6 +965,9 @@ public sealed class DrawUi(GameController game)
                     PulseFrame(gfx, portrait.Rect, PairColor(nextPending), 2, pulsePhase);
                 else
                     gfx.DrawFrame(portrait.Rect, PairColor(matches[0]), 1);
+                // The move only wants part of this stack: say so on the portrait itself.
+                if (washIdx >= 0 && portrait.Count > chosen[washIdx].Count)
+                    gfx.DrawTextWithBackground($"split {chosen[washIdx].Count}", new Vector2(portrait.Rect.Center.X, portrait.Rect.Bottom - 48), PairColor(washIdx), FontAlign.Center, Color.FromArgb(180, Color.Black));
                 var offset = 0f;
                 foreach (var i in matches)
                 {
@@ -942,10 +997,13 @@ public sealed class DrawUi(GameController game)
                         continue;
                     var dstRect = armySlots[slot];
                     RectangleF? srcRect = null;
-                    var armySrc = info.Management.Army.FirstOrDefault(a =>
-                        a.Troop.Key == chosen[i].Troop.Key && a.Count == chosen[i].Count &&
-                        a.Slot >= 0 && a.Slot != slot && a.Slot < armySlots.Length);
-                    if (armySrc != null)
+                    // The destination slot already holds a larger stack of this troop: that stack
+                    // is split in place, so no reserve portrait should be pointed at instead.
+                    var destSquad = info.Management.Army.FirstOrDefault(a => a.Slot == slot);
+                    var armySrc = ArmySourceFor(i);
+                    if (destSquad != null && destSquad.Troop.Key == chosen[i].Troop.Key && destSquad.Count > chosen[i].Count)
+                        srcRect = dstRect;
+                    else if (armySrc != null)
                         srcRect = armySlots[armySrc.Slot];
                     else
                     {
