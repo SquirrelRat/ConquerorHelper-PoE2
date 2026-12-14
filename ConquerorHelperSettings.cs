@@ -40,6 +40,10 @@ public class ConquerorHelperSettings : ISettings
     [Menu("Show breakdown panel")]
     public ToggleNode ShowBreakdown { get; set; } = new ToggleNode(false);
 
+    // Running power losses over the game's battle-power bar, and a final total when it hides.
+    [Menu("Show battle power losses")]
+    public ToggleNode ShowPowerLoss { get; set; } = new ToggleNode(true);
+
     public ColorNode NumberColor { get; set; } = new ColorNode(Color.White);
     public ColorNode CorrectColor { get; set; } = new ColorNode(Color.Lime);
     public ColorNode NextColor { get; set; } = new ColorNode(Color.Gold);

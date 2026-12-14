@@ -79,6 +79,22 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
     // state for a moment, then keep ignoring a frame that still reports the squad we put down.
     private long _heldSuppressUntil;
     private (int TroopKey, int Count)? _heldIgnored;
+    // Battle-power loss tracker. Phase: 0 none, 1 placing (baseline follows placements),
+    // 2 fighting (baseline frozen at the start click), 3 finished (bar hidden, summary stays).
+    private int _bpPhase;
+    private int _bpBasePlayer;
+    private int _bpBaseEnemy;
+    private int _bpCurPlayer;
+    private int _bpCurEnemy;
+    private int _bpCandPlayer;
+    private int _bpCandEnemy;
+    private bool _bpHasCandidate;
+    private bool _bpHasLive;
+    private bool _bpBaselineKnown;
+    private long _bpNextTick;
+    private RectangleF _bpRect;
+    private bool _bpRectKnown;
+
     private int _dragSlot = -1;
     // What was picked up, captured at click time. The dense index can re-resolve to a different
     // squad if the army reflows before the squad is put down.
@@ -91,7 +107,7 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
     public override bool Initialise()
     {
         _reader = new GameReader(GameController, Fail);
-        _ui = new DrawUi(GameController);
+        _ui = new DrawUi(GameController, _reader);
         return true;
     }
 
@@ -135,6 +151,14 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
         _carryKey = -1;
         _carryCount = 0;
         _battleLostAt = 0;
+        _bpPhase = 0;
+        _bpBasePlayer = _bpBaseEnemy = _bpCurPlayer = _bpCurEnemy = _bpCandPlayer = _bpCandEnemy = 0;
+        _bpHasCandidate = false;
+        _bpHasLive = false;
+        _bpBaselineKnown = false;
+        _bpNextTick = 0;
+        _bpRect = default;
+        _bpRectKnown = false;
         _solveArmy = null;
         _solveStock = null;
         _plansArmy = null;
@@ -172,6 +196,7 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
             }
 
             UpdateBattle();
+            UpdateBattlePower();
             UpdateDragAndHeld();
             UpdatePreplan();
             UpdateAudit();
@@ -181,6 +206,118 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
             _battle = null;
             _preplan = null;
             Fail($"{e.GetType().Name}: {e.Message}");
+        }
+    }
+
+    // Tracks the game's battle-power bar. While placing, the baseline follows the placed squads'
+    // power; it freezes when the start button goes away (fight on). When the bar panel hides at
+    // battle end, the phase flips to finished and the summary stays up until the next placement
+    // or an area change. Exact per-troop losses are not readable mid-fight (the roster lists are
+    // stale snapshots in-area); power lost is the live indicator.
+    private void UpdateBattlePower()
+    {
+        // Finished summaries clear as soon as the battle object goes, checked every tick (one
+        // property read); the element reads themselves throttle to 10 Hz outside the fight.
+        if (_bpPhase == 3 && !_reader.BattleObjectPresent)
+        {
+            _bpPhase = 0;
+            _bpHasCandidate = false;
+            _bpHasLive = false;
+            _bpBaselineKnown = false;
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        if (_bpPhase != 2 && now < _bpNextTick)
+            return;
+        _bpNextTick = now + 100;
+
+        var bp = _reader.ReadBattlePower();
+        var valid = bp?.Valid ?? false;
+        var visible = bp?.Visible ?? false;
+        var player = bp?.Player ?? 0;
+        var enemy = bp?.Enemy ?? 0;
+        var rect = bp?.Rect ?? default;
+
+        if (_reader.BattleStartVisible)
+        {
+            if (_bpPhase != 1)
+            {
+                // New battle: nothing from the previous one may leak into its baseline.
+                _bpHasCandidate = false;
+                _bpHasLive = false;
+                _bpBaselineKnown = false;
+            }
+
+            _bpPhase = 1;
+            if (valid && (player > 0 || enemy > 0))
+            {
+                _bpCandPlayer = player;
+                _bpCandEnemy = enemy;
+                _bpHasCandidate = true;
+            }
+        }
+        else if (_bpPhase == 1)
+        {
+            if (visible)
+            {
+                // The bar appearing while the start button is gone is the fight beginning:
+                // freeze the placement candidate as the baseline, provenance known.
+                _bpBasePlayer = _bpHasCandidate ? _bpCandPlayer : player;
+                _bpBaseEnemy = _bpHasCandidate ? _bpCandEnemy : enemy;
+                _bpCurPlayer = _bpBasePlayer;
+                _bpCurEnemy = _bpBaseEnemy;
+                _bpBaselineKnown = _bpHasCandidate;
+                _bpPhase = 2;
+            }
+            else if (!_reader.BattleObjectPresent)
+            {
+                // Backed out of placement and the battle is gone: reset, no phantom summary.
+                _bpPhase = 0;
+                _bpHasCandidate = false;
+                _bpHasLive = false;
+                _bpBaselineKnown = false;
+                return;
+            }
+            // Otherwise the window was closed mid-placement: stay in phase 1, candidate kept.
+        }
+        else if (_bpPhase == 0)
+        {
+            if (!visible)
+                return;
+            // Plugin enabled/reloaded mid-fight: baseline is the current strength, provenance
+            // unknown — the overlay stays suppressed for this fight rather than misreport.
+            _bpBasePlayer = player;
+            _bpBaseEnemy = enemy;
+            _bpCurPlayer = player;
+            _bpCurEnemy = enemy;
+            _bpBaselineKnown = false;
+            _bpPhase = 2;
+        }
+
+        if (_bpPhase == 2)
+        {
+            if (valid)
+            {
+                _bpCurPlayer = player;
+                _bpCurEnemy = enemy;
+                _bpHasLive = true;
+            }
+
+            if (!visible && _bpHasLive)
+                _bpPhase = 3;
+        }
+        else if (_bpPhase == 3 && valid)
+        {
+            // The element keeps its final numbers after hiding; refresh so a settle tick wins.
+            _bpCurPlayer = player;
+            _bpCurEnemy = enemy;
+        }
+
+        if (visible && rect.Width > 0 && rect.Height > 0)
+        {
+            _bpRect = rect;
+            _bpRectKnown = true;
         }
     }
 
@@ -241,8 +378,19 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
         {
             var click = _reader.MousePosition;
             var chipHit = false;
+            // Filter chip first: cycling the troop filter must not touch carry state. Gated on
+            // the army window actually being up, so a stale rect can never eat a battle click.
+            if (_reader.ArmyWindowVisible && _ui.LastFilterChip is { } filterRect
+                && click.X >= filterRect.Left && click.X <= filterRect.Right && click.Y >= filterRect.Top && click.Y <= filterRect.Bottom)
+            {
+                _ui.CycleTroopFilter();
+                chipHit = true;
+            }
+
             foreach (var (chipName, chipRect) in _ui.LastChips)
             {
+                if (chipHit)
+                    break;
                 if (click.X >= chipRect.Left && click.X <= chipRect.Right && click.Y >= chipRect.Top && click.Y <= chipRect.Bottom)
                 {
                     Settings.Objective.Value = chipName;
@@ -316,7 +464,7 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
                 {
                     var reservesNow = _reader.ReadReservePortraits();
                     // Modal split dialog open: clicks belong to it, not to carry pickup.
-                    if (_reader.ReadSplit(reservesNow) == null)
+                    if (_reader.ReadSplit(reservesNow) == null && !_reader.CurrencySplitVisible())
                     {
                         var wasKey = _carryKey;
                         var wasCount = _carryCount;
@@ -700,11 +848,12 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
             var searchRounds = Math.Min(2, Math.Clamp(Settings.CombatRounds.Value, 1, 20));
             var capDealt = Settings.CapDealt.Value;
             var lossWeight = Settings.LossWeight.Value;
+            var softPenalty = Settings.SoftLinePenalty.Value;
             var objective = ActiveObjective();
             _choosingStartedTick = Environment.TickCount64;
             _choosing = Task.Run(() => Solver.ChooseStock(
                 snapshot.Management.Stock, snapshot.Enemy, snapshot.Siege, rows, cols, blocked,
-                CombatConstants.Default, searchRounds, capDealt, lossWeight, token, objective), token);
+                CombatConstants.Default, searchRounds, capDealt, lossWeight, token, objective, softPenalty), token);
         }
 
         // Manual army<->reserve transfers don't change stock totals (or the key), but they do
@@ -844,7 +993,7 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
                 var button = slotRects == null
                     ? GameController.IngameState.IngameUi.WorldMap?.Conquerors?.AttackMissionWindow?.AttackButton?.GetClientRectCache
                     : null;
-                _ui.DrawPreplan(Graphics, Settings, preplan, chosen, slots, slotRects, reserves, button, split, _heldCache, ActiveObjective(), _choosing != null, _changedSlots, _changedAtTick);
+                _ui.DrawPreplan(Graphics, Settings, preplan, chosen, slots, slotRects, reserves, button, split, _heldCache, ActiveObjective(), _choosing != null, _changedSlots, _changedAtTick, _reader.ReadSplitRect());
                 chipsDrawn = true;
             }
             else if (_reader.ArmyWindowVisible)
@@ -853,6 +1002,9 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
                     _reader.ReadReservePortraits());
                 chipsDrawn = true;
             }
+
+            _ui.DrawBattlePowerLoss(Graphics, Settings, _bpPhase, _bpBasePlayer, _bpBaseEnemy,
+                _bpCurPlayer, _bpCurEnemy, _bpRect, _bpRectKnown, _bpBaselineKnown);
 
             if (!chipsDrawn)
                 _ui.ClearChips();

@@ -92,6 +92,9 @@ public partial class ConquerorHelper
         var arrows = HouseRows.Toggle("Move arrows (source to slot)", Settings.MoveArrows.Value, "arrows",
             "Curved line from the squad's portrait to the slot it belongs in, dashes pointing at the destination.");
         if (arrows != Settings.MoveArrows.Value) Settings.MoveArrows.Value = arrows;
+        var pl = HouseRows.Toggle("Battle power losses", Settings.ShowPowerLoss.Value, "powerLoss",
+            "Running losses over the battle-power bar, and a final total when the fight ends.");
+        if (pl != Settings.ShowPowerLoss.Value) Settings.ShowPowerLoss.Value = pl;
         var bd = HouseRows.Toggle("Show breakdown panel", Settings.ShowBreakdown.Value, "breakdown");
         if (bd != Settings.ShowBreakdown.Value) Settings.ShowBreakdown.Value = bd;
         HouseRows.NodeSlider(Settings.LineThickness, "Line thickness", "thickness");

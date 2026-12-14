@@ -131,8 +131,10 @@ public static class Combat
     /// <summary>Zone index of the unit's target: nearest lane first (ties to the lower lane), front row before back unless TargetsBackLine.</summary>
     public static int TargetZone(TroopDef unit, int col, TroopDef?[] board, int cols, bool[] alive)
     {
-        // ThrownWeapon ("throw weapon a limited distance") is modelled as back-row-first like TargetsBackLine.
-        var rows = unit.Has(Trait.TargetsBackLine) || unit.Has(Trait.ThrownWeapon) ? RowsBackFirst : RowsFrontFirst;
+        // ThrownWeapon counts as Melee (trait text; the troops carrying it are Melee-tagged in the
+        // files): no evidence they reach the back row over a front line, so they target front-first
+        // like other melee. Only TargetsBackLine seeks the back row.
+        var rows = unit.Has(Trait.TargetsBackLine) ? RowsBackFirst : RowsFrontFirst;
         // Lane order by distance, ties to the lower lane — generated without allocations
         // (this runs per attacker per round inside the solver's innermost loop).
         for (var d = 0; d < cols; d++)
@@ -188,7 +190,8 @@ public static class Combat
             var adjacent = Math.Abs(orow - row) + Math.Abs(ocol - col) == 1;
             if (adjacent)
                 hasAdjacentAlly = true;
-            if (giver.Troop.Has(Trait.MotivatingPercent) && (orow == row || ocol == col))
+            // "Aligned" is the same lane (same column either row), per the game's own keyword text.
+            if (giver.Troop.Has(Trait.MotivatingPercent) && ocol == col)
                 motivating = true;
             if (giver.Troop.Has(Trait.BuffsAllies) && ocol == col && orow == BackRow && row == FrontRow)
                 attackBuff = true;

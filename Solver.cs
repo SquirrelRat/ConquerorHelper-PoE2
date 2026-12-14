@@ -61,7 +61,18 @@ public static class Solver
     // same per-parts evaluations instead of re-solving from scratch.
     private static readonly ConcurrentDictionary<string, IReadOnlyDictionary<string, PlanCandidate>> PlansCache = new();
 
-    public static int PreferredRow(SquadState unit) => unit.Troop.Ranged ? Combat.BackRow : Combat.FrontRow;
+    // Buff/aura troops (DrawUi's troop filter uses this same mask — one definition, here).
+    private const Trait SupportTraits = Trait.MotivatingPercent | Trait.BuffsAllies | Trait.EmpowerFire
+        | Trait.EmpowerLightning | Trait.BuffLife | Trait.AlliesIntangible;
+
+    public static bool IsSupport(TroopDef troop) => (troop.Traits & SupportTraits) != 0;
+
+    // Supports prefer the back row even when melee-tagged: standing in front without cover got
+    // the Hornbearer mauled (30% lost vs ~2% predicted) while the lanes behind stayed safe.
+    // Preference only, not a hard rule: the exhaustive search may still spill a support into
+    // the front row when the back is full, at the usual line-break penalty.
+    public static int PreferredRow(SquadState unit) =>
+        unit.Troop.Ranged || IsSupport(unit.Troop) ? Combat.BackRow : Combat.FrontRow;
 
     private sealed class Best
     {
@@ -214,11 +225,17 @@ public static class Solver
     }
 
     private static double[] ProxyScore(string objective, SquadState[] squads, SquadState[] enemy, int rows, int cols,
-        int blockedZone, CombatConstants constants, int rounds, bool capDealt, float lossWeight, float enemyTotalStrength)
+        int blockedZone, CombatConstants constants, int rounds, bool capDealt, float lossWeight, float enemyTotalStrength,
+        float softLinePenaltyPct)
     {
         var zones = GreedyZones(squads, rows, cols, blockedZone);
         var metrics = Combat.Evaluate(squads, enemy, zones, cols, constants, Math.Min(rounds, 2), capDealt);
-        return ScoreTuple(objective, metrics, 0, lossWeight, enemyTotalStrength);
+        var penalty = 0f;
+        if (softLinePenaltyPct > 0)
+            for (var i = 0; i < squads.Length; i++)
+                if (zones[i] >= 0 && zones[i] / cols != PreferredRow(squads[i]))
+                    penalty += softLinePenaltyPct / 100f * Combat.StrengthOf(squads[i]);
+        return ScoreTuple(objective, metrics, penalty, lossWeight, enemyTotalStrength);
     }
 
     // Same ordering as Beats, without building a Best object per comparison.
@@ -259,11 +276,27 @@ public static class Solver
         var best = Objectives.ToDictionary(o => o, _ => new Best { Score = [-1e18, -1e18, -1e18, -1e18, -1e18] });
         var board = new int[req.Own.Length];
         Array.Fill(board, -1);
+        // Row preference and front-spill eligibility, computed once: Arrange is the hot loop.
+        // Only the two strongest supports may spill into the front row — with every support
+        // eligible, the leaf count explodes combinatorially (measured x209 worst bound).
+        var prefRow = new int[req.Own.Length];
+        var spillOk = new bool[req.Own.Length];
+        for (var i = 0; i < req.Own.Length; i++)
+            prefRow[i] = PreferredRow(req.Own[i]);
+        var spillLeft = 2;
+        foreach (var i in req.Own.Select((u, idx) => idx).Where(i => IsSupport(req.Own[i].Troop))
+                     .OrderByDescending(i => Combat.StrengthOf(req.Own[i])))
+        {
+            if (spillLeft-- <= 0)
+                break;
+            spillOk[i] = true;
+        }
+
         var spare = new int[req.Rows];
         foreach (var zone in zones)
             spare[zone / req.Cols]++;
-        foreach (var unit in req.Own)
-            spare[PreferredRow(unit)]--;
+        for (var i = 0; i < req.Own.Length; i++)
+            spare[prefRow[i]]--;
         // +1 voluntary bench per row: the exhaustive pass (not just local search) may bench
         // one squad per row on merit instead of being forced to deploy every preferred unit.
         for (var r = 0; r < spare.Length; r++)
@@ -302,7 +335,11 @@ public static class Solver
             var row = zone / req.Cols;
             for (var i = 0; i < req.Own.Length; i++)
             {
-                if ((used & (1 << i)) != 0 || PreferredRow(req.Own[i]) != row)
+                if ((used & (1 << i)) != 0)
+                    continue;
+                // The two strongest supports may spill into the front row when the back row is
+                // full; the line-break penalty in the score keeps that the exception.
+                if (prefRow[i] != row && !(prefRow[i] == Combat.BackRow && row == Combat.FrontRow && spillOk[i]))
                     continue;
                 // Identical squads are interchangeable, so only the lowest still-free index may
                 // take this spot. That enumerates each distinct arrangement once: stock splits
@@ -452,7 +489,8 @@ public static class Solver
         bool capDealt,
         float lossWeight,
         CancellationToken token,
-        string objective = Steady)
+        string objective = Steady,
+        float softLinePenaltyPct = 30)
     {
         if (rows < 2 || cols < 1 || stock.Length == 0)
             return [];
@@ -497,28 +535,47 @@ public static class Solver
             if (squads.Length == 0)
                 return ([-1e18, 0], squads);
             var weights = ComputeLossWeights(squads, stockTotals);
-            var cacheKey = $"{string.Join(",", parts)}|{enemySig}|{rows}x{cols}|b{blockedZone}|r{rounds}|c{capDealt}|w{lossWeight}|{stockSig}";
+            var cacheKey = $"{string.Join(",", parts)}|{enemySig}|{rows}x{cols}|b{blockedZone}|r{rounds}|c{capDealt}|w{lossWeight}|p{softLinePenaltyPct}|{stockSig}";
             if (PlansCache.Count > 1024)
                 PlansCache.Clear();
-            var plans = PlansCache.GetOrAdd(cacheKey, _ => SolvePlacement(new PlacementRequest(squads, enemy, blockedZone, rows, cols, constants, rounds, capDealt, 0, lossWeight, null, LocalSoft: false, LossWeights: weights, Token: token)));
+            var plans = PlansCache.GetOrAdd(cacheKey, _ => SolvePlacement(new PlacementRequest(squads, enemy, blockedZone, rows, cols, constants, rounds, capDealt, softLinePenaltyPct, lossWeight, null, LocalSoft: false, LossWeights: weights, Token: token)));
             var plan = plans.TryGetValue(objective, out var found) ? found : plans[Steady];
-            var penalty = SoftPenalty(new PlacementRequest(squads, enemy, blockedZone, rows, cols, constants, rounds, capDealt, 0, lossWeight, null), plan.ZoneByUnit);
+            var penalty = SoftPenalty(new PlacementRequest(squads, enemy, blockedZone, rows, cols, constants, rounds, capDealt, softLinePenaltyPct, lossWeight, null), plan.ZoneByUnit);
             return (ScoreTuple(objective, plan.Metrics, penalty, lossWeight, enemyTotalStrength), squads);
         }
 
         bool Fits(int[] parts)
         {
             var used = new int[rows];
+            var total = 0;
+            var supportBack = 0;
+            var capacityTotal = 0;
+            for (var r = 0; r < rows; r++)
+                capacityTotal += capacity[r];
             for (var i = 0; i < stock.Length; i++)
             {
                 if (parts[i] > stock[i].Count)
                     return false;
-                used[PreferredRow(stock[i])] += parts[i];
+                var pref = PreferredRow(stock[i]);
+                used[pref] += parts[i];
+                total += parts[i];
+                if (pref == Combat.BackRow && IsSupport(stock[i].Troop))
+                    supportBack += parts[i];
             }
 
+            if (total > capacityTotal)
+                return false;
+            // Back-row overflow may spill into the front only up to the number of back-row
+            // support parts — those are the only squads Arrange can place in front. Ranged
+            // overflow would just be benched, so it does not fit.
+            if (used[Combat.BackRow] - capacity[Combat.BackRow] > supportBack)
+                return false;
             for (var r = 0; r < rows; r++)
-                if (used[r] > capacity[r])
+            {
+                if (r != Combat.BackRow && used[r] > capacity[r])
                     return false;
+            }
+
             return true;
         }
 
@@ -575,7 +632,7 @@ public static class Solver
                 var squads = Split(neighbours[i]);
                 proxy[i] = (squads.Length == 0
                     ? new[] { -1e18, 0.0 }
-                    : ProxyScore(objective, squads, enemy, rows, cols, blockedZone, constants, rounds, capDealt, lossWeight, enemyTotalStrength),
+                    : ProxyScore(objective, squads, enemy, rows, cols, blockedZone, constants, rounds, capDealt, lossWeight, enemyTotalStrength, softLinePenaltyPct),
                     i);
             });
             Array.Sort(proxy, (a, b) => CompareScore(b.Score, a.Score));
@@ -633,6 +690,10 @@ public static class Solver
             {
                 if (slots[i] >= 0 || chosen[i].Troop.Key != squad.Troop.Key || chosen[i].Count != squad.Count)
                     continue;
+                // A support already sitting in a front army slot keeps it only as a last resort:
+                // deferring here lets the preferred-row pass below move it to the back.
+                if (IsSupport(chosen[i].Troop) && squad.Slot < cols)
+                    continue;
                 if (previous != null && i < previous.Length && previous[i] == squad.Slot)
                 {
                     match = i;
@@ -651,7 +712,8 @@ public static class Solver
         {
             if (slots[i] >= 0)
                 continue;
-            if (previous != null && i < previous.Length && Free(previous[i]))
+            if (previous != null && i < previous.Length && Free(previous[i])
+                && !(IsSupport(chosen[i].Troop) && previous[i] >= 0 && previous[i] < cols))
             {
                 Take(i, previous[i]);
                 continue;

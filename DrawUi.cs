@@ -16,8 +16,10 @@ using RectangleF = ExileCore2.Shared.RectangleF;
 
 namespace ConquerorHelper;
 
-public sealed class DrawUi(GameController game)
+public sealed class DrawUi(GameController game, GameReader? reader = null)
 {
+    private readonly GameReader? _reader = reader;
+
     private const float BadgePadding = 0.15f;
 
     // Game portrait paths are atlas textures, not files. Verified live: Graphics.DrawImage
@@ -58,6 +60,25 @@ public sealed class DrawUi(GameController game)
 
     public (string Name, RectangleF Rect)[] LastChips { get; private set; } = [];
 
+    // Troop filter chip in the army header: cycles All -> Melee -> Ranged -> Support -> Daze.
+    // Matching portraits stay bright, everything else dims. Replaces the old R/M/S/D letter
+    // boxes on every portrait, which were clutter at a glance.
+    public RectangleF? LastFilterChip { get; private set; }
+
+    private static readonly string[] TroopFilters = ["All", "Melee", "Ranged", "Support", "Daze"];
+    private int _troopFilter;
+
+    public void CycleTroopFilter() => _troopFilter = (_troopFilter + 1) % TroopFilters.Length;
+
+    private bool MatchesFilter(TroopDef troop) => TroopFilters[_troopFilter] switch
+    {
+        "Melee" => !troop.Ranged,
+        "Ranged" => troop.Ranged,
+        "Support" => Solver.IsSupport(troop),
+        "Daze" => troop.Has(Trait.DazesFrontline) || troop.Has(Trait.DazeRanged),
+        _ => true,
+    };
+
     // The game's popup/tooltip card (e.g. troop detail on hover). Anything of ours underneath
     // it must not draw, or it scribbles over the card's text.
     private RectangleF? TooltipRect()
@@ -89,7 +110,11 @@ public sealed class DrawUi(GameController game)
         return new RectangleF(left, top, w, h);
     }
 
-    public void ClearChips() => LastChips = [];
+    public void ClearChips()
+    {
+        LastChips = [];
+        LastFilterChip = null;
+    }
 
     public void DrawBattle(
         Graphics gfx,
@@ -102,6 +127,8 @@ public sealed class DrawUi(GameController game)
         (int TroopKey, int Count)? held,
         RectangleF[]? panelRects = null)
     {
+        // The planner's filter chip does not exist in this view; never leave its rect clickable.
+        LastFilterChip = null;
         // The camera can vanish between the solve and this frame; every projection below needs it.
         if (game.IngameState.Camera.ConquerorsCamera == null)
             return;
@@ -176,13 +203,53 @@ public sealed class DrawUi(GameController game)
 
     }
 
+    // Running battle-power losses, drawn just above the game's own bar. Phase 2 is mid-fight;
+    // phase 3 is after the bar panel hid at battle end, when the summary stays on its last
+    // known spot. Numbers are power lost from the frozen start-of-fight baseline: exact
+    // per-troop losses are not readable mid-fight, power is the live indicator.
+    private string? _bpLossText;
+    private (int, int, int, int, bool, bool) _bpLossKey;
+    private Vector2 _bpLossSize;
+
+    public void DrawBattlePowerLoss(Graphics gfx, ConquerorHelperSettings settings, int phase,
+        int basePlayer, int baseEnemy, int curPlayer, int curEnemy, RectangleF anchor, bool anchorKnown, bool baselineKnown)
+    {
+        // Without a placement-phase baseline (plugin enabled mid-fight) the numbers would only
+        // count losses since that moment — fail closed and show nothing rather than mislead.
+        if (!settings.ShowPowerLoss.Value || !anchorKnown || !baselineKnown || (phase != 2 && phase != 3))
+            return;
+        var lostP = Math.Max(0, basePlayer - curPlayer);
+        var lostE = Math.Max(0, baseEnemy - curEnemy);
+        var pctP = basePlayer > 0 ? (int)Math.Round(lostP * 100.0 / basePlayer) : 0;
+        var pctE = baseEnemy > 0 ? (int)Math.Round(lostE * 100.0 / baseEnemy) : 0;
+        var key = (lostP, lostE, pctP, pctE, phase == 3, baselineKnown);
+        if (_bpLossText == null || _bpLossKey != key)
+        {
+            _bpLossKey = key;
+            _bpLossText = phase == 3
+                ? $"Battle over: You lost {lostP} ({pctP}%) | Enemy lost {lostE} ({pctE}%)"
+                : $"You lost {lostP} ({pctP}%) | Enemy lost {lostE} ({pctE}%)";
+            _bpLossSize = gfx.MeasureText(_bpLossText);
+        }
+
+        var text = _bpLossText;
+        var size = _bpLossSize;
+        var rect = new RectangleF(anchor.Center.X - size.X / 2f - 10f, anchor.Top - size.Y - 12f, size.X + 20f, size.Y + 8f);
+        gfx.DrawBox(rect, Color.FromArgb(190, Color.Black), 6f);
+        gfx.DrawFrame(rect, settings.NextColor.Value, 1);
+        gfx.DrawText(text, new Vector2(rect.X + 10f, rect.Y + 4f), Color.White);
+    }
+
     // Chip geometry depends only on the strategy names, so it is built once.
     private static readonly float[] ChipWidths = Solver.Objectives.Select(o => 34f + o.Length * 8.5f).ToArray();
     private static readonly float ChipTotal = ChipWidths.Sum() + 8f * (ChipWidths.Length - 1);
 
     // The strategy selector on its own, for the battle view while a plan is still solving.
-    public void DrawBattleChips(Graphics gfx, ConquerorHelperSettings settings, string objective, RectangleF[]? panelRects = null) =>
+    public void DrawBattleChips(Graphics gfx, ConquerorHelperSettings settings, string objective, RectangleF[]? panelRects = null)
+    {
+        LastFilterChip = null;
         DrawBattleChipsHere(gfx, settings, objective, panelRects);
+    }
 
     // Battle chips stand vertically just right of the bottom-left unit panel, in the same stack
     // style as the planner selector. Anchoring to the panel's own rects keeps them clear of the
@@ -526,31 +593,42 @@ public sealed class DrawUi(GameController game)
         return new RectangleF(x, mouse.Y + 18f, w, 26f);
     }
 
-    // Role letter boxes at a portrait's top-right: R (ranged) / M (melee), S (support buffer), D (dazer).
-    private const Trait SupportTraits = Trait.MotivatingPercent | Trait.BuffsAllies | Trait.EmpowerFire
-        | Trait.EmpowerLightning | Trait.BuffLife | Trait.AlliesIntangible;
+    // The filter chip in the army window header, right of the "YOUR ARMY" text: that text is
+    // the only dead space in the window, and the chip sits inside the panel so clicks land on
+    // the overlay instead of falling through to the game underneath.
+    private static readonly string[] TroopFilterLabels = TroopFilters.Select(f => $"Filter: {f}").ToArray();
 
-    private void DrawRoleBoxes(Graphics gfx, TroopDef def, RectangleF rect)
+    private void DrawTroopFilterChip(Graphics gfx, ConquerorHelperSettings settings, RectangleF? avoid)
     {
-        // Drawn for around 40 portraits per frame, so no list and no per-call allocation.
-        var isSupport = (def.Traits & SupportTraits) != 0;
-        var isDazer = def.Has(Trait.DazesFrontline) || def.Has(Trait.DazeRanged);
-        var count = 1 + (isSupport ? 1 : 0) + (isDazer ? 1 : 0);
-        var x = rect.Right - 4 - count * 22 - (count - 1) * 4;
-        Box(def.Ranged ? "R" : "M", def.Ranged ? Color.DarkGreen : Color.DarkRed, Color.White);
-        if (isSupport)
-            Box("S", Color.Purple, Color.White);
-        if (isDazer)
-            Box("D", Color.Goldenrod, Color.Black);
-
-        void Box(string letter, Color bg, Color fg)
+        var window = game.IngameState.IngameUi.ConquerorsArmyWindow;
+        if (window is not { IsVisible: true })
         {
-            var box = new RectangleF(x, rect.Y + 4, 22, 22);
-            gfx.DrawBox(box, Color.FromArgb(220, bg), 4f);
-            gfx.DrawFrame(box, Color.FromArgb(200, Color.White), 1);
-            gfx.DrawText(letter, new Vector2(box.Center.X, box.Y + 2), fg, FontAlign.Center);
-            x += 26;
+            LastFilterChip = null;
+            return;
         }
+
+        var wr = window.GetClientRectCache;
+        if (wr.Width <= 0)
+        {
+            LastFilterChip = null;
+            return;
+        }
+
+        var label = TroopFilterLabels[_troopFilter];
+        var rect = new RectangleF(wr.Left + 150f, wr.Top + 8f, 34f + label.Length * 8.5f, 28f);
+        // Never scribble over the split dialog or the troop card, and never leave a live
+        // click rect for a chip that is not on screen.
+        if ((avoid is { } av && Intersects(rect, av)) || (TooltipRect() is { } tt && Intersects(rect, tt)))
+        {
+            LastFilterChip = null;
+            return;
+        }
+
+        LastFilterChip = rect;
+        var active = _troopFilter != 0;
+        gfx.DrawBox(rect, Color.FromArgb(210, Color.Black), 7f);
+        gfx.DrawFrame(rect, active ? settings.NextColor.Value : Color.DimGray, active ? 2 : 1);
+        gfx.DrawText(label, new Vector2(rect.Center.X, rect.Y + 5), active ? settings.NextColor.Value : Color.White, FontAlign.Center);
     }
 
     private void DrawCarryTile(Graphics gfx, ConquerorHelperSettings settings, Vector2 mouse, string number, string name)
@@ -709,11 +787,26 @@ public sealed class DrawUi(GameController game)
         string objective,
         bool solving,
         IReadOnlyCollection<int> changedSlots,
-        long changedAtTick)
+        long changedAtTick,
+        RectangleF? splitRectIn = null)
     {
+        // Keep-clear rect for whichever split popup is open: the confirmation window (reserve
+        // splits, rect hoisted from the reader so it is read once per Render, not twice) or the
+        // currency shift-click menu (army-stack splits, verified live in the dev tree). It must
+        // not depend on ReadSplit resolving the troop.
+        var splitRect = splitRectIn ?? _reader?.CurrencySplitRect();
+
+        if (splitRect == null && split is { } resolved)
+        {
+            var r = resolved.Rect;
+            if (r.Width > 0 && r.Height > 0)
+                splitRect = new RectangleF(r.Left - 14f, r.Top - 14f, r.Width + 28f, r.Height + 28f);
+        }
+
         // Carrying a squad: the game shows no troop card, so no overlay has to step aside for one.
         // The split dialog, when open, is a modal over the roster: chips under it stay clean too.
-        DrawPlannerChips(gfx, settings, objective, solving, carrying: held != null, reserves, avoid: split?.Rect);
+        DrawPlannerChips(gfx, settings, objective, solving, carrying: held != null, reserves, avoid: splitRect);
+        DrawTroopFilterChip(gfx, settings, splitRect);
         // Stock lookups by troop key, built once per frame instead of a lambda scan per portrait.
         var stockDefs = new Dictionary<int, TroopDef>(info.Management.Stock.Length);
         var stockCounts = new Dictionary<int, int>(info.Management.Stock.Length);
@@ -757,7 +850,7 @@ public sealed class DrawUi(GameController game)
             }
 
             // The split dialog is modal over the roster: nothing of ours draws under it.
-            var splitRect = split?.Rect;
+            // (splitRect was computed above, straight off the confirmation window.)
             var pulsePhase = (Environment.TickCount64 % 1400) / 1400f;
             var nextPending = pending.Count > 0 ? pending[0] : -1;
             // Each pending move gets its own colour, shared by its source and destination
@@ -921,7 +1014,22 @@ public sealed class DrawUi(GameController game)
                     }
                 }
 
-                DrawRoleBoxes(gfx, chosen[i].Troop, rect);
+                // Filter active and the squad actually in this slot is not it: fade it back.
+                // (Keyed on the occupant, not the planned troop — during a pending move the
+                // destination label and the portrait under it are different troops.)
+                if (_troopFilter != 0)
+                {
+                    var occupant = chosen[i].Troop;
+                    foreach (var a in info.Management.Army)
+                        if (a.Slot == slot)
+                        {
+                            occupant = a.Troop;
+                            break;
+                        }
+
+                    if (!MatchesFilter(occupant))
+                        gfx.DrawBox(rect, Color.FromArgb(140, Color.Black), 4f);
+                }
             }
 
             // Clip to the reserve list viewport: below-the-fold portraits report rects under
@@ -963,7 +1071,12 @@ public sealed class DrawUi(GameController game)
                 }
 
                 if (stockDefs.TryGetValue(portrait.TroopKey, out var stockDef))
-                    DrawRoleBoxes(gfx, stockDef, portrait.Rect);
+                {
+                    if (_troopFilter != 0 && !MatchesFilter(stockDef))
+                        gfx.DrawBox(portrait.Rect, Color.FromArgb(140, Color.Black));
+                    else if (_troopFilter != 0)
+                        gfx.DrawFrame(portrait.Rect, Color.White, 2);
+                }
                 if (matches.Count == 0)
                 {
                     if (isHeldPortrait)
@@ -1049,7 +1162,7 @@ public sealed class DrawUi(GameController game)
                 var number = matchIdx >= 0 ? $"{chosenSlots[matchIdx] + 1}" : "";
                 // While the split dialog is open it owns the screen (and the cursor is on its
                 // slider): no carry arrow or pill over it, the "Select N" prompt is the guidance.
-                if (split == null && matchIdx >= 0 && chosenSlots[matchIdx] >= 0 && chosenSlots[matchIdx] < armySlots.Length)
+                if (splitRect == null && matchIdx >= 0 && chosenSlots[matchIdx] >= 0 && chosenSlots[matchIdx] < armySlots.Length)
                 {
                     // Carried: the arrow leaves the cursor tile and marches into the destination slot.
                     var destRect = armySlots[chosenSlots[matchIdx]];
@@ -1059,7 +1172,7 @@ public sealed class DrawUi(GameController game)
                         PairColor(matchIdx), settings.Animations.Value, 3f, tooltip);
                 }
 
-                if (split == null)
+                if (splitRect == null)
                     DrawCarryTile(gfx, settings, mouse, number, heldName);
             }
 

@@ -286,6 +286,51 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
 
     public bool BattleWindowVisible => game.IngameState.IngameUi.ConquerorsBattleWindow is { IsVisible: true };
 
+    public bool BattleStartVisible => game.IngameState.IngameUi.ConquerorsBattleWindow?.StartBattleButton is { IsVisible: true };
+
+    public bool BattleObjectPresent => game.IngameState.ServerData.ConquerorsBattle != null;
+
+    // The game's own battle-power bar (You vs Enemy) at the bottom of the screen. Its numbers
+    // move live as squads take damage, and the last values stay readable after the panel hides
+    // at battle end (verified live: IsValid stays true with the final numbers).
+    public (bool Valid, bool Visible, int Player, int Enemy, RectangleF Rect)? ReadBattlePower()
+    {
+        var el = game.IngameState.IngameUi.ConquerorsBattlePower;
+        if (el == null)
+            return null;
+        return (el.IsValid, el.IsVisible, el.PlayerPower, el.EnemyPower, el.GetClientRectCache);
+    }
+
+    // Confirmation-window slider panel rect (reserve splits). Expanded a little to cover the
+    // dialog chrome. Shared by the planner draw and the Tick click guard.
+    public RectangleF? ReadSplitRect()
+    {
+        var window = game.IngameState.IngameUi.ConquerorsConfirmationWindow;
+        if (window is not { IsVisible: true, SliderPanel: { } panel })
+            return null;
+        var r = panel.GetClientRectCache;
+        return r.Width > 0 && r.Height > 0 ? Expand(r, 14f) : null;
+    }
+
+    // The currency shift-click menu is the split popup for army stacks (verified live in the
+    // dev tree: (CurrencyShiftClickMenu)134->0, panel 242x119 at the cursor). Rect expanded 10px.
+    public RectangleF? CurrencySplitRect()
+    {
+        var menu = game.IngameState.IngameUi.CurrencyShiftClickMenu;
+        if (menu is not { IsVisible: true } || menu.ChildCount == 0)
+            return null;
+        var panel = menu.GetChildAtIndex(0);
+        if (panel is not { IsVisibleLocal: true })
+            return null;
+        var r = panel.GetClientRectCache;
+        return r.Width > 0 && r.Height > 0 ? Expand(r, 10f) : null;
+    }
+
+    public bool CurrencySplitVisible() => CurrencySplitRect() != null;
+
+    private static RectangleF Expand(RectangleF r, float by) =>
+        new(r.Left - by, r.Top - by, r.Width + by * 2f, r.Height + by * 2f);
+
     // Panel rects are slot-indexed (one frame per army slot, including empties): require the
     // full slot count so callers can index by Squad.Slot safely.
     public RectangleF[]? ReadBattlePanelRects()
