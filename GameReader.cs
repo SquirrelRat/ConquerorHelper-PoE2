@@ -4,6 +4,7 @@ using System.Linq;
 using System.Numerics;
 using System.Windows.Forms;
 using ExileCore2;
+using ExileCore2.PoEMemory;
 using ExileCore2.PoEMemory.Elements.Conquerors;
 using ExileCore2.PoEMemory.FilesInMemory.Conquerors;
 using ExileCore2.PoEMemory.MemoryObjects.Conquerors;
@@ -34,8 +35,6 @@ public sealed record BattleInfo(
 public sealed record PreplanInfo(
     ManagementInfo Management,
     SquadState[] Enemy,
-    bool AttackVisible,
-    bool ArmyVisible,
     bool Siege);
 
 public sealed record ReservePortrait(int TroopKey, int Count, RectangleF Rect, long FrameAddress);
@@ -50,6 +49,12 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
     private bool _defsBuilt;
     private List<ConquerorsMissionEnemyTroop>? _siegesFrom;
     private HashSet<string> _siegeArmies = new();
+
+    // Atlas (maps) mission enemy source: the popup grid element and the last enemy read from
+    // it, kept while the army window is open after the popup closes.
+    private Element? _atlasGrid;
+    private long _nextPopupSearch;
+    private SquadState[]? _atlasEnemy;
 
     public bool ArmySlots(out int slots)
     {
@@ -223,30 +228,174 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
         var ui = game.IngameState.IngameUi;
         var attack = ui.WorldMap?.Conquerors?.AttackMissionWindow;
         var armyVisible = ui.ConquerorsArmyWindow is { IsVisible: true };
-        if (attack == null || !(attack.IsVisible || armyVisible))
+        var worldMapVisible = ui.WorldMap is { IsVisible: true };
+        // Cheap gate before the roster read: no Conquerors surface open, no per-tick management
+        // allocation in ordinary gameplay.
+        if (!(attack is { IsVisible: true }) && !armyVisible && !worldMapVisible)
             return false;
         if (ReadManagement() is not { } mgmt)
             return false;
 
-        if (attack.EnemyTroops is not { } enemyTroops)
-            return false;
-        var enemy = new List<SquadState>();
-        for (var i = 0; i < Math.Min(enemyTroops.Count, 8); i++)
+        // Enemy sources by presence, not by read success: a visible source with empty frames
+        // fails closed instead of silently substituting another mission's enemy. Priority:
+        // attack window (campaign), atlas popup mission element (maps), then the last atlas
+        // enemy while the army window is open (army-window-alone planning, as in campaign).
+        SquadState[]? enemy = null;
+        var haveSource = false;
+        if (attack is { IsVisible: true })
         {
-            var frame = enemyTroops[i];
+            enemy = ReadEnemyFrames(attack.EnemyTroops);
+            haveSource = true;
+        }
+        else
+        {
+            haveSource = ReadAtlasMissionEnemy(out enemy);
+        }
+
+        if (!haveSource && armyVisible)
+            enemy = _atlasEnemy;
+        if (enemy == null || enemy.Length == 0)
+            return false;
+        info = new PreplanInfo(mgmt, enemy, IsSiege(enemy));
+        return true;
+    }
+
+    private SquadState[]? ReadEnemyFrames(IReadOnlyList<ConquerorsTroopFrame>? frames)
+    {
+        if (frames == null)
+            return null;
+        var enemy = new List<SquadState>();
+        for (var i = 0; i < Math.Min(frames.Count, 8); i++)
+        {
+            var frame = frames[i];
             if (frame is not { IsEmpty: false, IsVisibleLocal: true } || frame.TroopType is not { } type)
                 continue;
             if (ToSquad(type, frame.Count, -1, i / 4, i % 4) is { } s)
                 enemy.Add(s);
         }
 
-        if (enemy.Count == 0)
-            return false;
-        info = new PreplanInfo(mgmt, enemy.ToArray(), attack.IsVisible, armyVisible, IsSiege(enemy));
-        return true;
+        return enemy.Count > 0 ? enemy.ToArray() : null;
     }
 
-    public bool IsSiege(List<SquadState> enemy)
+    // Maps flow: selecting a castle on the atlas opens a popup whose mission element carries
+    // the enemy troops. Found by its background texture (CompositionEnemyBg.dds), the same
+    // element the game draws the enemy grid on. The search only descends into visible direct
+    // WorldMap children carrying a popup texture, so the no-popup case costs a handful of
+    // texture reads instead of a full tree walk twice a second. The found grid element is
+    // cached while it stays visible; every read of the cached wrapper is guarded, and a
+    // wrapper that throws or goes stale is dropped and re-searched. Returns true when a grid
+    // is present (enemy may still be null if its frames are unreadable this tick).
+    private bool ReadAtlasMissionEnemy(out SquadState[]? enemy)
+    {
+        enemy = null;
+        var worldMap = game.IngameState.IngameUi.WorldMap;
+        if (worldMap is not { IsVisible: true })
+            return false;
+        try
+        {
+            if (_atlasGrid == null || !_atlasGrid.IsVisible || !HasTexture(_atlasGrid, EnemyGridTexture))
+            {
+                _atlasGrid = null;
+                var now = Environment.TickCount64;
+                if (now < _nextPopupSearch)
+                    return false;
+                _nextPopupSearch = now + 500;
+                _atlasGrid = FindAtlasGrid(worldMap);
+                if (_atlasGrid == null)
+                    return false;
+            }
+
+            if (_atlasGrid.Parent?.Parent is not { } section)
+                return true;
+            var mission = section.AsObject<ConquerorsMissionElement>();
+            enemy = ReadEnemyFrames(mission?.EnemyTroops);
+            if (enemy != null)
+                _atlasEnemy = enemy;
+            return true;
+        }
+        catch
+        {
+            _atlasGrid = null;
+            return false;
+        }
+    }
+
+    // Clears the atlas grid/enemy cache. Called on area change so a previous area's enemy can
+    // never be presented as the current mission.
+    public void ResetAtlasCache()
+    {
+        _atlasGrid = null;
+        _atlasEnemy = null;
+        _nextPopupSearch = 0;
+    }
+
+    private const string EnemyGridTexture = "CompositionEnemyBg.dds";
+    private const string AtlasPopupTexture = "AtlasMapCoWPopup.dds";
+    private const string AtlasPopupSelectedTexture = "AtlasMapCoWPopupSelected.dds";
+
+    private static Element? FindAtlasGrid(Element worldMap)
+    {
+        foreach (var child in worldMap.Children)
+        {
+            Element? found = null;
+            try
+            {
+                if (!child.IsVisible)
+                    continue;
+                if (!HasTexture(child, AtlasPopupTexture) && !HasTexture(child, AtlasPopupSelectedTexture))
+                    continue;
+                found = FindByTexture(child, EnemyGridTexture);
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (found != null)
+                return found;
+        }
+
+        return null;
+    }
+
+    private static bool HasTexture(Element element, string texture) =>
+        element.TextureName?.EndsWith(texture, StringComparison.OrdinalIgnoreCase) == true;
+
+    private static Element? FindByTexture(Element root, string texture)
+    {
+        Element? found = null;
+        var visited = 0;
+        void Walk(Element el, int depth)
+        {
+            if (found != null || el == null || depth > 8 || visited >= 20000)
+                return;
+            visited++;
+            try
+            {
+                if (el.IsVisible && HasTexture(el, texture))
+                {
+                    found = el;
+                    return;
+                }
+
+                foreach (var c in el.Children)
+                {
+                    if (found != null || visited >= 20000)
+                        break;
+                    Walk(c, depth + 1);
+                }
+            }
+            catch
+            {
+                // a single unreadable element must not abort the search
+            }
+        }
+
+        Walk(root, 0);
+        return found;
+    }
+
+    public bool IsSiege(IReadOnlyList<SquadState> enemy)
     {
         var rows = game.Files.ConquerorsMissionEnemyTroops?.EntriesList;
         if (rows == null)

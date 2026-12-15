@@ -168,6 +168,7 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
         _auditStarted = false;
         _auditBefore.Clear();
         _battleNullSince = 0;
+        _reader?.ResetAtlasCache();
         if (_ui != null)
             _ui.ClearChips();
     }
