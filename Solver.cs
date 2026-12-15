@@ -224,9 +224,47 @@ public static class Solver
         return zones;
     }
 
+    private static long FieldedPower(SquadState[] squads)
+    {
+        long power = 0;
+        foreach (var s in squads)
+            power += (long)s.Troop.Power * s.Count;
+        return power;
+    }
+
+    // Objective-specific tie-breaks, appended after the primary tuple. When the fight is
+    // saturated — a wipe at no loss under every objective, which happens whenever the fielded
+    // force overwhelms the enemy inside the search rounds — the primary tuples tie exactly
+    // and every strategy returns the seed plan unchanged. Cheapest-wipe objectives strip
+    // unneeded troops on ties; Maximum Damage keeps everything and maximises raw damage.
+    private static double[] AppendTieBreak(string objective, double[] score, Evaluation metrics, SquadState[] squads)
+    {
+        if (objective == Overwhelm)
+            return [.. score, metrics.RawDealt, FieldedPower(squads)];
+        long troops = 0;
+        foreach (var s in squads)
+            troops += s.Count;
+        return [.. score, -(double)troops];
+    }
+
+    // The mission's minimum army-power gate, prepended to every planner score: candidates that
+    // reach the required power always outrank those that do not, and below the gate more power
+    // is always better (capped at the requirement, so above it the strategy alone decides).
+    // With no known requirement the objective score passes through unchanged.
+    private static double[] WithPowerGate(double[] objectiveScore, long fieldedPower, int requiredPower)
+    {
+        if (requiredPower <= 0)
+            return objectiveScore;
+        var gated = new double[objectiveScore.Length + 2];
+        gated[0] = fieldedPower >= requiredPower ? 1 : 0;
+        gated[1] = Math.Min(fieldedPower, requiredPower);
+        Array.Copy(objectiveScore, 0, gated, 2, objectiveScore.Length);
+        return gated;
+    }
+
     private static double[] ProxyScore(string objective, SquadState[] squads, SquadState[] enemy, int rows, int cols,
         int blockedZone, CombatConstants constants, int rounds, bool capDealt, float lossWeight, float enemyTotalStrength,
-        float softLinePenaltyPct)
+        float softLinePenaltyPct, int requiredPower)
     {
         var zones = GreedyZones(squads, rows, cols, blockedZone);
         var metrics = Combat.Evaluate(squads, enemy, zones, cols, constants, Math.Min(rounds, 2), capDealt);
@@ -235,7 +273,9 @@ public static class Solver
             for (var i = 0; i < squads.Length; i++)
                 if (zones[i] >= 0 && zones[i] / cols != PreferredRow(squads[i]))
                     penalty += softLinePenaltyPct / 100f * Combat.StrengthOf(squads[i]);
-        return ScoreTuple(objective, metrics, penalty, lossWeight, enemyTotalStrength);
+        var objectiveScore = AppendTieBreak(objective,
+            ScoreTuple(objective, metrics, penalty, lossWeight, enemyTotalStrength), metrics, squads);
+        return WithPowerGate(objectiveScore, FieldedPower(squads), requiredPower);
     }
 
     // Same ordering as Beats, without building a Best object per comparison.
@@ -490,7 +530,8 @@ public static class Solver
         float lossWeight,
         CancellationToken token,
         string objective = Steady,
-        float softLinePenaltyPct = 30)
+        float softLinePenaltyPct = 30,
+        int requiredPower = 0)
     {
         if (rows < 2 || cols < 1 || stock.Length == 0)
             return [];
@@ -535,13 +576,15 @@ public static class Solver
             if (squads.Length == 0)
                 return ([-1e18, 0], squads);
             var weights = ComputeLossWeights(squads, stockTotals);
-            var cacheKey = $"{string.Join(",", parts)}|{enemySig}|{rows}x{cols}|b{blockedZone}|r{rounds}|c{capDealt}|w{lossWeight}|p{softLinePenaltyPct}|{stockSig}";
+            var cacheKey = $"{string.Join(",", parts)}|{enemySig}|{rows}x{cols}|b{blockedZone}|r{rounds}|c{capDealt}|w{lossWeight}|p{softLinePenaltyPct}|req{requiredPower}|{stockSig}";
             if (PlansCache.Count > 1024)
                 PlansCache.Clear();
             var plans = PlansCache.GetOrAdd(cacheKey, _ => SolvePlacement(new PlacementRequest(squads, enemy, blockedZone, rows, cols, constants, rounds, capDealt, softLinePenaltyPct, lossWeight, null, LocalSoft: false, LossWeights: weights, Token: token)));
             var plan = plans.TryGetValue(objective, out var found) ? found : plans[Steady];
             var penalty = SoftPenalty(new PlacementRequest(squads, enemy, blockedZone, rows, cols, constants, rounds, capDealt, softLinePenaltyPct, lossWeight, null), plan.ZoneByUnit);
-            return (ScoreTuple(objective, plan.Metrics, penalty, lossWeight, enemyTotalStrength), squads);
+            var objectiveScore = AppendTieBreak(objective,
+                ScoreTuple(objective, plan.Metrics, penalty, lossWeight, enemyTotalStrength), plan.Metrics, squads);
+            return (WithPowerGate(objectiveScore, FieldedPower(squads), requiredPower), squads);
         }
 
         bool Fits(int[] parts)
@@ -632,7 +675,7 @@ public static class Solver
                 var squads = Split(neighbours[i]);
                 proxy[i] = (squads.Length == 0
                     ? new[] { -1e18, 0.0 }
-                    : ProxyScore(objective, squads, enemy, rows, cols, blockedZone, constants, rounds, capDealt, lossWeight, enemyTotalStrength, softLinePenaltyPct),
+                    : ProxyScore(objective, squads, enemy, rows, cols, blockedZone, constants, rounds, capDealt, lossWeight, enemyTotalStrength, softLinePenaltyPct, requiredPower),
                     i);
             });
             Array.Sort(proxy, (a, b) => CompareScore(b.Score, a.Score));

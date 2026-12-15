@@ -792,7 +792,7 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
 
         var key = string.Join(";", _preplan.Management.Stock.Select(s => $"{s.Troop.Key},{s.Count}"))
             + "|" + string.Join(";", _preplan.Enemy.Select(s => $"{s.Row},{s.Col},{s.Troop.Key},{s.Count}"))
-            + $"|{_preplan.Siege}|{Settings.LossWeight.Value}|{Settings.CapDealt.Value}|{Settings.CombatRounds.Value}|{ActiveObjective()}";
+            + $"|{_preplan.Siege}|req{_preplan.RequiredPower}|{Settings.LossWeight.Value}|{Settings.CapDealt.Value}|{Settings.CombatRounds.Value}|{ActiveObjective()}";
         if (key != _preplanKey)
         {
             _preplanKey = key;
@@ -850,11 +850,12 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
             var capDealt = Settings.CapDealt.Value;
             var lossWeight = Settings.LossWeight.Value;
             var softPenalty = Settings.SoftLinePenalty.Value;
+            var requiredPower = snapshot.RequiredPower;
             var objective = ActiveObjective();
             _choosingStartedTick = Environment.TickCount64;
             _choosing = Task.Run(() => Solver.ChooseStock(
                 snapshot.Management.Stock, snapshot.Enemy, snapshot.Siege, rows, cols, blocked,
-                CombatConstants.Default, searchRounds, capDealt, lossWeight, token, objective, softPenalty), token);
+                CombatConstants.Default, searchRounds, capDealt, lossWeight, token, objective, softPenalty, requiredPower), token);
         }
 
         // Manual army<->reserve transfers don't change stock totals (or the key), but they do

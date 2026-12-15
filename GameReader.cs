@@ -35,6 +35,7 @@ public sealed record BattleInfo(
 public sealed record PreplanInfo(
     ManagementInfo Management,
     SquadState[] Enemy,
+    int RequiredPower,
     bool Siege);
 
 public sealed record ReservePortrait(int TroopKey, int Count, RectangleF Rect, long FrameAddress);
@@ -52,9 +53,12 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
 
     // Atlas (maps) mission enemy source: the popup grid element and the last enemy read from
     // it, kept while the army window is open after the popup closes.
-    private Element? _atlasGrid;
+    private Element? _atlasPopup;
     private long _nextPopupSearch;
     private SquadState[]? _atlasEnemy;
+    private int _atlasRequired;
+    private string? _requiredSig;
+    private int _requiredValue;
 
     public bool ArmySlots(out int slots)
     {
@@ -241,22 +245,31 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
         // attack window (campaign), atlas popup mission element (maps), then the last atlas
         // enemy while the army window is open (army-window-alone planning, as in campaign).
         SquadState[]? enemy = null;
+        var requiredPower = 0;
         var haveSource = false;
         if (attack is { IsVisible: true })
         {
             enemy = ReadEnemyFrames(attack.EnemyTroops);
             haveSource = true;
+            if (enemy != null)
+                requiredPower = ResolveRequired(enemy, attack);
         }
         else
         {
             haveSource = ReadAtlasMissionEnemy(out enemy);
+            if (enemy != null)
+                requiredPower = _atlasRequired;
         }
 
         if (!haveSource && armyVisible)
+        {
             enemy = _atlasEnemy;
+            requiredPower = _atlasRequired;
+        }
+
         if (enemy == null || enemy.Length == 0)
             return false;
-        info = new PreplanInfo(mgmt, enemy, IsSiege(enemy));
+        info = new PreplanInfo(mgmt, enemy, requiredPower, IsSiege(enemy));
         return true;
     }
 
@@ -277,14 +290,14 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
         return enemy.Count > 0 ? enemy.ToArray() : null;
     }
 
-    // Maps flow: selecting a castle on the atlas opens a popup whose mission element carries
-    // the enemy troops. Found by its background texture (CompositionEnemyBg.dds), the same
-    // element the game draws the enemy grid on. The search only descends into visible direct
-    // WorldMap children carrying a popup texture, so the no-popup case costs a handful of
-    // texture reads instead of a full tree walk twice a second. The found grid element is
-    // cached while it stays visible; every read of the cached wrapper is guarded, and a
-    // wrapper that throws or goes stale is dropped and re-searched. Returns true when a grid
-    // is present (enemy may still be null if its frames are unreadable this tick).
+    // Maps flow: clicking a castle on the atlas opens the SELECTED popup (AtlasMapCoWPopupSelected
+    // texture on a direct WorldMap child) whose mission element carries the enemy troops and the
+    // Required power text. Hovering a node shows the sibling unselected popup instead — that
+    // preview must not trigger solves, so only the selected texture counts as a source here.
+    // The popup element is cached while it stays visible; every read of the cached wrapper is
+    // guarded, and a wrapper that throws or goes stale is dropped and re-searched (throttled).
+    // Returns true when a selected popup is present (enemy may still be null if its frames are
+    // unreadable this tick).
     private bool ReadAtlasMissionEnemy(out SquadState[]? enemy)
     {
         enemy = null;
@@ -293,86 +306,184 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
             return false;
         try
         {
-            if (_atlasGrid == null || !_atlasGrid.IsVisible || !HasTexture(_atlasGrid, EnemyGridTexture))
+            if (_atlasPopup == null || !_atlasPopup.IsVisible || !HasTexture(_atlasPopup, AtlasPopupSelectedTexture))
             {
-                _atlasGrid = null;
+                _atlasPopup = null;
                 var now = Environment.TickCount64;
                 if (now < _nextPopupSearch)
                     return false;
                 _nextPopupSearch = now + 500;
-                _atlasGrid = FindAtlasGrid(worldMap);
-                if (_atlasGrid == null)
+                _atlasPopup = FindSelectedPopup(worldMap);
+                if (_atlasPopup == null)
                     return false;
             }
 
-            if (_atlasGrid.Parent?.Parent is not { } section)
+            var section = FindMissionSection(_atlasPopup);
+            if (section == null)
                 return true;
             var mission = section.AsObject<ConquerorsMissionElement>();
             enemy = ReadEnemyFrames(mission?.EnemyTroops);
             if (enemy != null)
+            {
                 _atlasEnemy = enemy;
+                _atlasRequired = ResolveRequired(enemy, section);
+            }
+
             return true;
         }
         catch
         {
-            _atlasGrid = null;
+            _atlasPopup = null;
             return false;
         }
     }
 
-    // Clears the atlas grid/enemy cache. Called on area change so a previous area's enemy can
+    // Clears the atlas popup/enemy cache. Called on area change so a previous area's enemy can
     // never be presented as the current mission.
     public void ResetAtlasCache()
     {
-        _atlasGrid = null;
+        _atlasPopup = null;
         _atlasEnemy = null;
+        _atlasRequired = 0;
+        _requiredSig = null;
+        _requiredValue = 0;
         _nextPopupSearch = 0;
     }
 
-    private const string EnemyGridTexture = "CompositionEnemyBg.dds";
-    private const string AtlasPopupTexture = "AtlasMapCoWPopup.dds";
-    private const string AtlasPopupSelectedTexture = "AtlasMapCoWPopupSelected.dds";
-
-    private static Element? FindAtlasGrid(Element worldMap)
+    // The mission's minimum army power exists only as a text node ("Required:" label with the
+    // number beside it — verified live in both popup flows; no typed property carries it).
+    // Resolved once per distinct enemy composition and cached by that signature.
+    private int ResolveRequired(SquadState[] enemy, Element root)
     {
-        foreach (var child in worldMap.Children)
+        var sig = string.Join(";", enemy.Select(e => $"{e.Troop.Key}:{e.Count}@{e.Row},{e.Col}"));
+        if (sig == _requiredSig)
+            return _requiredValue;
+        var value = FindRequiredPower(root);
+        if (value > 0)
         {
-            Element? found = null;
+            _requiredSig = sig;
+            _requiredValue = value;
+        }
+
+        return value;
+    }
+
+    private static int FindRequiredPower(Element root)
+    {
+        Element? label = null;
+        var visited = 0;
+        void Walk(Element el, int depth)
+        {
+            if (label != null || el == null || depth > 6 || visited >= 2000)
+                return;
+            visited++;
             try
             {
-                if (!child.IsVisible)
-                    continue;
-                if (!HasTexture(child, AtlasPopupTexture) && !HasTexture(child, AtlasPopupSelectedTexture))
-                    continue;
-                found = FindByTexture(child, EnemyGridTexture);
+                if ((el.TextNoTags ?? "").Trim() == "Required:")
+                {
+                    label = el;
+                    return;
+                }
+
+                foreach (var c in el.Children)
+                {
+                    if (label != null || visited >= 2000)
+                        break;
+                    Walk(c, depth + 1);
+                }
             }
             catch
             {
-                continue;
+                // unreadable element: skip it
             }
+        }
 
-            if (found != null)
-                return found;
+        Walk(root, 0);
+        if (label?.Parent is not { } labelParent)
+            return 0;
+        var result = 0;
+        var visited2 = 0;
+        void WalkValue(Element el, int depth)
+        {
+            if (result > 0 || el == null || depth > 4 || visited2 >= 500)
+                return;
+            visited2++;
+            try
+            {
+                var txt = (el.TextNoTags ?? "").Trim();
+                if (txt.Length >= 2 && txt.All(ch => char.IsDigit(ch) || ch == ',')
+                    && int.TryParse(txt.Replace(",", ""), out var n) && n > 0)
+                {
+                    result = n;
+                    return;
+                }
+
+                foreach (var c in el.Children)
+                {
+                    if (result > 0 || visited2 >= 500)
+                        break;
+                    WalkValue(c, depth + 1);
+                }
+            }
+            catch
+            {
+                // unreadable element: skip it
+            }
+        }
+
+        WalkValue(labelParent, 0);
+        return result;
+    }
+
+    private const string AtlasPopupSelectedTexture = "AtlasMapCoWPopupSelected.dds";
+
+    private static bool HasTexture(Element element, string texture) =>
+        element.TextureName?.EndsWith(texture, StringComparison.OrdinalIgnoreCase) == true;
+
+    private static Element? FindSelectedPopup(Element worldMap)
+    {
+        foreach (var child in worldMap.Children)
+        {
+            try
+            {
+                if (child.IsVisible && HasTexture(child, AtlasPopupSelectedTexture))
+                    return child;
+            }
+            catch
+            {
+                // unreadable child: keep scanning
+            }
         }
 
         return null;
     }
 
-    private static bool HasTexture(Element element, string texture) =>
-        element.TextureName?.EndsWith(texture, StringComparison.OrdinalIgnoreCase) == true;
-
-    private static Element? FindByTexture(Element root, string texture)
+    // The mission section inside the selected popup: verified live at popup child [1][25] in
+    // both popup states. Validated by its mission element actually carrying enemy frames; if
+    // the direct path ever moves, fall back to a bounded subtree search for it.
+    private static Element? FindMissionSection(Element popup)
     {
+        try
+        {
+            var direct = popup.GetChildAtIndex(1)?.GetChildAtIndex(25);
+            if (direct != null && direct.AsObject<ConquerorsMissionElement>()?.EnemyTroops != null)
+                return direct;
+        }
+        catch
+        {
+            // fall through to the search
+        }
+
         Element? found = null;
         var visited = 0;
         void Walk(Element el, int depth)
         {
-            if (found != null || el == null || depth > 8 || visited >= 20000)
+            if (found != null || el == null || depth > 6 || visited >= 2000)
                 return;
             visited++;
             try
             {
-                if (el.IsVisible && HasTexture(el, texture))
+                if (el.AsObject<ConquerorsMissionElement>()?.EnemyTroops != null)
                 {
                     found = el;
                     return;
@@ -380,7 +491,7 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
 
                 foreach (var c in el.Children)
                 {
-                    if (found != null || visited >= 20000)
+                    if (found != null || visited >= 2000)
                         break;
                     Walk(c, depth + 1);
                 }
@@ -391,7 +502,7 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
             }
         }
 
-        Walk(root, 0);
+        Walk(popup, 0);
         return found;
     }
 

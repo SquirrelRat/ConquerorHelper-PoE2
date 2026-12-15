@@ -807,6 +807,19 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
         // The split dialog, when open, is a modal over the roster: chips under it stay clean too.
         DrawPlannerChips(gfx, settings, objective, solving, carrying: held != null, reserves, avoid: splitRect);
         DrawTroopFilterChip(gfx, settings, splitRect);
+        // Planned fielded power against the mission's minimum, right of the filter chip.
+        if (info.RequiredPower > 0 && LastFilterChip is { } powerChip)
+        {
+            long fieldedPower = 0;
+            foreach (var s in chosen)
+                fieldedPower += (long)s.Troop.Power * s.Count;
+            var meets = fieldedPower >= info.RequiredPower;
+            var powerRect = new RectangleF(powerChip.Right + 12, powerChip.Y, 190, 28);
+            if (TooltipRect() is not { } tt || !Intersects(powerRect, tt))
+                gfx.DrawTextWithBackground($"Power {fieldedPower} / {info.RequiredPower}",
+                    new Vector2(powerChip.Right + 12, powerChip.Y + 5), meets ? Color.Lime : Color.OrangeRed,
+                    FontAlign.Left, Color.FromArgb(180, Color.Black));
+        }
         // Stock lookups by troop key, built once per frame instead of a lambda scan per portrait.
         var stockDefs = new Dictionary<int, TroopDef>(info.Management.Stock.Length);
         var stockCounts = new Dictionary<int, int>(info.Management.Stock.Length);
