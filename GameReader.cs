@@ -40,8 +40,6 @@ public sealed record PreplanInfo(
 
 public sealed record ReservePortrait(int TroopKey, int Count, RectangleF Rect, long FrameAddress);
 
-public sealed record AltheaSlot(TroopDef? Troop, int Count, RectangleF Rect);
-
 public sealed record SplitInfo(int TroopKey, int Value, int Max, RectangleF Rect);
 
 public sealed class GameReader(GameController game, Func<string, bool> fail)
@@ -377,8 +375,7 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
         _nextPopupSearch = 0;
         _reserveCache = null;
         _reserveCacheAt = 0;
-        _altheaCache = null;
-        _altheaCacheAt = 0;
+        _reserveRetryAt = 0;
     }
 
     // The mission's minimum army power exists only as a text node ("Required:" label with the
@@ -618,97 +615,6 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
     }
 
     public bool CurrencySplitVisible() => CurrencySplitRect() != null;
-
-    // Althea's Army strength: the Commander section of the army window (ArmySection child 1,
-    // eight troop slots under her portrait, present only after her quest unlocks). Her troops
-    // are moved out of ServerData Reserves into her slots, so the planner stock (Army +
-    // Reserves) already excludes them; this reads her assigned strength (sum Power*Count,
-    // matching the number the game shows) back from the slot frames for display. Path
-    // verified live: section[1][0][1][1][0..7] are ConquerorsTroopFrames.
-    private AltheaSlot[]? _altheaCache;
-    private long _altheaCacheAt;
-
-    public AltheaSlot[] ReadAltheaSlots()
-    {
-        var now = Environment.TickCount64;
-        if (_altheaCache is { } cached && now - _altheaCacheAt < 100)
-            return cached;
-        try
-        {
-            var section = game.IngameState.IngameUi.ConquerorsArmyWindow?.ArmySection;
-            if (section is not { IsVisibleLocal: true } || section.ChildCount <= 1)
-                return [];
-            var branch = section.GetChildAtIndex(1);
-            if (branch is not { IsVisibleLocal: true } || branch.ChildCount <= 0)
-                return [];
-            var mid = branch.GetChildAtIndex(0);
-            if (mid is not { IsVisibleLocal: true } || mid.ChildCount <= 1)
-                return [];
-            var inner = mid.GetChildAtIndex(1);
-            if (inner is not { IsVisibleLocal: true } || inner.ChildCount <= 1)
-                return [];
-            var slots = inner.GetChildAtIndex(1);
-            if (slots is not { IsVisibleLocal: true })
-                return [];
-            var result = new List<AltheaSlot>();
-            for (var i = 0; i < slots.ChildCount && i < 16; i++)
-            {
-                var el = slots.GetChildAtIndex(i);
-                if (el == null)
-                {
-                    result.Add(new AltheaSlot(null, 0, default));
-                    continue;
-                }
-
-                var rect = el.GetClientRectCache;
-                var frame = el.AsObject<ExileCore2.PoEMemory.Elements.Conquerors.ConquerorsTroopFrame>();
-                if (frame is { IsEmpty: false } && frame.TroopType is { } type && Def(type.Key) is { } def
-                    && frame.Count is > 0 and <= MaxCount)
-                    result.Add(new AltheaSlot(def, frame.Count, rect));
-                else
-                    result.Add(new AltheaSlot(null, 0, rect));
-            }
-
-            _altheaCache = result.ToArray();
-            _altheaCacheAt = now;
-            return _altheaCache;
-        }
-        catch
-        {
-            fail("Althea slots unreadable");
-            _altheaCache = [];
-            _altheaCacheAt = now;
-            return [];
-        }
-    }
-
-    public long ReadAltheaPower()
-    {
-        long power = 0;
-        foreach (var slot in ReadAltheaSlots())
-            if (slot.Troop is { } troop)
-                power += (long)troop.Power * slot.Count;
-        return power;
-    }
-
-    // The atlas army-summary panel at the bottom-centre of the world map (your fielded
-    // army under its commander's portrait): WorldMap child 16, child 3, verified live
-    // (rect 775,930 370x132 at 1728x1080, troop-count texts inside). Overlay chip stacks
-    // must not draw over it when it is open.
-    public RectangleF? AtlasArmyPanelRect()
-    {
-        var worldMap = game.IngameState.IngameUi.WorldMap;
-        if (worldMap is not { IsVisible: true } || worldMap.ChildCount <= 16)
-            return null;
-        var branch = worldMap.GetChildAtIndex(16);
-        if (branch is not { IsVisibleLocal: true } || branch.ChildCount <= 3)
-            return null;
-        var panel = branch.GetChildAtIndex(3);
-        if (panel is not { IsVisibleLocal: true })
-            return null;
-        var r = panel.GetClientRectCache;
-        return r.Width > 0 && r.Height > 0 ? r : null;
-    }
 
     private static RectangleF Expand(RectangleF r, float by) =>
         new(r.Left - by, r.Top - by, r.Width + by * 2f, r.Height + by * 2f);

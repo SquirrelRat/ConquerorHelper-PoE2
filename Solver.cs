@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -9,8 +10,8 @@ using System.Threading.Tasks;
 //
 // Placement: exhaustive search over line-respecting boards (melee front / ranged back pools,
 // benching allowed), then a local soft-line improvement pass (moves, swaps, bench/deploy) so a
-// line-break can still win when the matchup gain beats the penalty. One pass tracks the best
-// board for every objective, so switching objective per battle is a dictionary lookup.
+// line-break can still win when the matchup gain beats the penalty. One hybrid objective
+// scores every board (the five named strategies were scrapped in Phase 2).
 //
 // Planner (stock -> squads): hill-climb over how each stocked troop type is split into squads,
 // scored by the placement solver in hard-line mode for speed. The final chosen squads are
@@ -19,12 +20,24 @@ using System.Threading.Tasks;
 namespace ConquerorHelper;
 
 public sealed record PlanCandidate(
-    string Objective,
     int[] ZoneByUnit,
     UnitRow[] Rows,
     Evaluation Metrics,
     float SoftPenaltyStrength,
-    int[] BenchedSlots);
+    int[] BenchedSlots,
+    // Improving boards recorded during the search (replay visualisation), or null when
+    // recording was off (planner path). Decimated to <= 240 frames by SolvePlacement.
+    int[][]? History = null);
+
+// Published by the deep planner search while it runs (worker thread): the best EXACT-scored
+// squads so far, how many candidates have been screened/confirmed, and elapsed time. The UI
+// shows BestSquads live; IsFinal marks the settled result (same squads ChooseStock returns).
+public sealed record PlannerProgress(
+    SquadState[] BestSquads,
+    int Candidates,
+    int ExactConfirmed,
+    double ElapsedMs,
+    bool IsFinal);
 
 public sealed record PlacementRequest(
     SquadState[] Own,
@@ -40,26 +53,19 @@ public sealed record PlacementRequest(
     int[]? PlacedZoneByUnit,
     bool LocalSoft = true,
     float[]? LossWeights = null,
-    CancellationToken Token = default);
+    CancellationToken Token = default,
+    bool RecordHistory = false);
 
 public static class Solver
 {
-    // Our strategy names (not the old plugin's Surest win / Fewest losses):
-    //   Steady     - wipe the enemy at a balanced trade (progress minus losses, troop-weighted).
-    //   Safeguard  - wipe the enemy at minimum weighted troop cost.
-    //   Overwhelm  - maximum damage/margin, troop count barely matters.
-    //   Blitz      - fastest wipe (fewest rounds), then damage, then cost.
-    //   Bodyguard  - wipe while minimising the worst single squad's loss %.
-    public const string Steady = "Balanced";
-    public const string Safeguard = "Minimise Losses";
-    public const string Overwhelm = "Maximum Damage";
-    public const string Blitz = "Fastest Kill";
-    public const string Bodyguard = "Protect Squads";
-    public static readonly string[] Objectives = [Steady, Safeguard, Overwhelm, Blitz, Bodyguard];
+    // One hybrid objective (the five named strategies were scrapped: audit showed they
+    // produce identical boards in most fights - gates dominate contested fights, and
+    // saturated fights tie on primary scores). Ordering: wipe tier, damage-vs-losses
+    // scalar (LossWeight slider tunes the trade), worst-squad loss, rounds, damage.
 
     // Placement results by (squads, enemy, search settings): switching objective re-uses the
     // same per-parts evaluations instead of re-solving from scratch.
-    private static readonly ConcurrentDictionary<string, IReadOnlyDictionary<string, PlanCandidate>> PlansCache = new();
+    private static readonly ConcurrentDictionary<string, PlanCandidate> PlansCache = new();
 
     // Buff/aura troops (DrawUi's troop filter uses this same mask — one definition, here).
     private const Trait SupportTraits = Trait.MotivatingPercent | Trait.BuffsAllies | Trait.EmpowerFire
@@ -89,24 +95,19 @@ public static class Solver
         public float Penalty;
     }
 
-    // Steady carries a kill-progress term (3x capped dealt): benching everyone scores 0 and
-    // must never beat a plan that actually fights an even trade.
-    private static double[] ScoreTuple(string objective, Evaluation m, float penaltyStrength, float lossWeight, float enemyTotalStrength)
+    // The single hybrid objective. Wipe tier first (a wipe always beats a non-wipe, even a
+    // cheap one - this replaces Steady's old ability to decline a costly wipe). Then the
+    // damage-vs-losses scalar (3x capped dealt carries kill progress so benching everyone
+    // scores 0 and never beats an even trade; LossWeight charges scarcity-weighted troops).
+    // Worst-squad loss and rounds follow as tie-breaks only; damage last.
+    private static double[] ScoreTuple(Evaluation m, float penaltyStrength, float lossWeight, float enemyTotalStrength)
     {
         var lostAdj = m.EffectiveLostStrength + penaltyStrength;
         // Wipe tier scaled far past the Beats tolerance (a bare 1.0 would tie with 0 at eps=1).
         // Round/troop/percent components are likewise scaled so sub-unit differences (1 round,
         // 0.01 troops, 1%) clear the epsilon floor instead of tying.
         var wipes = enemyTotalStrength > 0 && m.CappedDealt >= enemyTotalStrength * 0.999f ? 1e12 : 0.0;
-        return objective switch
-        {
-            // Safeguard: wipes compete on weighted losses, then effective HP lost; non-wipes on damage.
-            Safeguard => [wipes, wipes > 0 ? 0.0 : m.CappedDealt, -m.LostTroopsWeighted * 100, -lostAdj, m.CappedDealt],
-            Overwhelm => [m.CappedDealt, m.CappedDealt - lostAdj, -m.LostTroopsWeighted * 100],
-            Blitz => [-m.RoundsToWipe * 1000.0, m.CappedDealt, -m.LostTroopsWeighted * 100, -lostAdj],
-            Bodyguard => [wipes, wipes > 0 ? -m.MaxLossPct * 100 : m.CappedDealt, -lostAdj, -m.LostTroopsWeighted * 100, m.CappedDealt],
-            _ => [3.0 * m.CappedDealt - lostAdj - lossWeight * m.LostTroopsWeighted, -lostAdj], // Steady
-        };
+        return [wipes, 3.0 * m.CappedDealt - lostAdj - lossWeight * m.LostTroopsWeighted, -m.MaxLossPct * 100, -m.RoundsToWipe * 1000.0, m.CappedDealt];
     }
 
     /// <summary>Scarcity weight per squad: fielding most of a type's total stock costs more per troop lost.
@@ -169,6 +170,28 @@ public static class Solver
             if (zoneByUnit[i] >= 0 && zoneByUnit[i] == req.PlacedZoneByUnit[i])
                 kept++;
         return kept;
+    }
+
+    // Defender rule (hard constraint): a board with anything placed in the back row but
+    // nothing placed in the front row leaves the back row indefended - enemies target
+    // front-first, so with no front presence they simply shoot the back row directly.
+    // Callers only reject on this when a front-capable squad exists in the fielded set:
+    // an all-ranged stock has no defender to field and must still be usable alone.
+    private static bool BackWithoutFront(int[] zoneByUnit, int cols)
+    {
+        var hasBack = false;
+        var hasFront = false;
+        foreach (var zone in zoneByUnit)
+        {
+            if (zone < 0)
+                continue;
+            if (zone / cols == Combat.BackRow)
+                hasBack = true;
+            else if (zone / cols == Combat.FrontRow)
+                hasFront = true;
+        }
+
+        return hasBack && !hasFront;
     }
 
     private static Evaluation EvaluateBoard(PlacementRequest req, int[] zoneByUnit) =>
@@ -243,6 +266,39 @@ public static class Solver
             }
         }
 
+        // Defender rule: pass 0 already fronts every front-preferred squad it can, so this
+        // only fires in odd corners (e.g. the one free front zone was blocked). Move the
+        // strongest benched front-capable squad (front-preferred, or a support) up front.
+        if (rows == 2 && BackWithoutFront(zones, cols))
+        {
+            var defender = -1;
+            var defenderStrength = -1f;
+            for (var i = 0; i < squads.Length; i++)
+            {
+                if (zones[i] >= 0)
+                    continue;
+                if (PreferredRow(squads[i]) != Combat.FrontRow && !IsSupport(squads[i].Troop))
+                    continue;
+                var strength = Combat.StrengthOf(squads[i]);
+                if (strength > defenderStrength)
+                {
+                    defenderStrength = strength;
+                    defender = i;
+                }
+            }
+
+            if (defender >= 0)
+                for (var col = 0; col < cols; col++)
+                {
+                    var zone = Combat.FrontRow * cols + col;
+                    if (taken[zone])
+                        continue;
+                    taken[zone] = true;
+                    zones[defender] = zone;
+                    break;
+                }
+        }
+
         return zones;
     }
 
@@ -265,26 +321,28 @@ public static class Solver
         return power;
     }
 
-    // Objective-specific tie-breaks, appended after the primary tuple. When the fight is
-    // saturated — a wipe at no loss under every objective, which happens whenever the fielded
-    // force overwhelms the enemy inside the search rounds — the primary tuples tie exactly
-    // and every strategy returns the seed plan unchanged. Cheapest-wipe objectives strip
-    // unneeded troops on ties; Maximum Damage keeps everything and maximises raw damage.
-    private static double[] AppendTieBreak(string objective, double[] score, Evaluation metrics, SquadState[] squads)
+    // Tie-break appended after the primary tuple, in BOTH paths (planner proxy/exact and
+    // battle Consider/LocalImprove): when the fight is saturated (a wipe at no loss, which
+    // happens whenever the fielded force overwhelms the enemy inside the search rounds)
+    // the primary scores tie exactly, and this strips unneeded troops - fewest placed
+    // troops wins. Counts cover PLACED squads only (zones[i] >= 0): benched bodies must
+    // not win ties on phantom power/troops.
+    private static double[] AppendTieBreak(double[] score, SquadState[] squads, int[] zones)
     {
-        if (objective == Overwhelm)
-            return [.. score, metrics.RawDealt, FieldedPower(squads)];
         long troops = 0;
-        foreach (var s in squads)
-            troops += s.Count;
-        return [.. score, -(double)troops];
+        for (var i = 0; i < squads.Length && i < zones.Length; i++)
+            if (zones[i] >= 0)
+                troops += squads[i].Count;
+        // Scaled x100 like the other count components: unscaled, a 1-troop difference (1.0)
+        // never clears Beats' eps floor (>= 1) and the bench decision never fires.
+        return [.. score, -(double)troops * 100];
     }
 
     // Power gates, prepended to every planner score, in order: meet the mission's required
     // power (the hard attack gate), climb toward it, then reach a winning margin over the
     // enemy (125% of enemy power — merely matching it was annihilated in the simplified
     // away-from-camera sim even at 92%), then climb toward that. Both capped components go
-    // flat once their tier is met, so above the margin the strategy alone decides. With
+    // flat once their tier is met, so above the margin the hybrid score alone decides. With
     // neither requirement nor enemy power known the objective score passes through unchanged.
     private static double[] WithPowerGate(double[] objectiveScore, long fieldedPower, int requiredPower, long enemyPower)
     {
@@ -300,19 +358,22 @@ public static class Solver
         return gated;
     }
 
-    private static double[] ProxyScore(string objective, SquadState[] squads, SquadState[] enemy, int rows, int cols,
+    private static double[] ProxyScore(SquadState[] squads, SquadState[] enemy, int rows, int cols,
         int blockedZone, CombatConstants constants, int rounds, bool capDealt, float lossWeight, float enemyTotalStrength,
-        float softLinePenaltyPct, int requiredPower, long enemyPower)
+        float softLinePenaltyPct, int requiredPower, long enemyPower, IReadOnlyDictionary<int, int> stockTotals)
     {
         var zones = GreedyZones(squads, rows, cols, blockedZone);
-        var metrics = Combat.Evaluate(squads, enemy, zones, cols, constants, Math.Min(rounds, 2), capDealt);
+        // Same scarcity weights as the exact path: scoring the proxy unweighted ranked
+        // neighbours differently (up to 2.5x on scarce types) from the confirmation scores.
+        var metrics = Combat.Evaluate(squads, enemy, zones, cols, constants, Math.Min(rounds, 2), capDealt,
+            ComputeLossWeights(squads, stockTotals));
         var penalty = 0f;
         if (softLinePenaltyPct > 0)
             for (var i = 0; i < squads.Length; i++)
                 if (zones[i] >= 0 && zones[i] / cols != PreferredRow(squads[i]))
                     penalty += softLinePenaltyPct / 100f * Combat.StrengthOf(squads[i]);
-        var objectiveScore = AppendTieBreak(objective,
-            ScoreTuple(objective, metrics, penalty, lossWeight, enemyTotalStrength), metrics, squads);
+        var objectiveScore = AppendTieBreak(
+            ScoreTuple(metrics, penalty, lossWeight, enemyTotalStrength), squads, zones);
         return WithPowerGate(objectiveScore, FieldedPowerPlaced(squads, zones), requiredPower, enemyPower);
     }
 
@@ -336,13 +397,13 @@ public static class Solver
         return 0;
     }
 
-    public static IReadOnlyDictionary<string, PlanCandidate> SolvePlacement(PlacementRequest req)
+    public static PlanCandidate SolvePlacement(PlacementRequest req)
     {
         if (req.Own.Length > 30 || req.Rows < 2 || req.Cols < 1)
         {
             var emptyZones = Enumerable.Repeat(-1, req.Own.Length).ToArray();
             var emptyMetrics = new Evaluation(0, 0, 0, 0, 0, [], [], req.Rounds + 1, 0, 0);
-            return Objectives.ToDictionary(o => o, o => new PlanCandidate(o, emptyZones, [], emptyMetrics, 0, []));
+            return new PlanCandidate(emptyZones, [], emptyMetrics, 0, []);
         }
 
         var zones = new List<int>();
@@ -355,7 +416,7 @@ public static class Solver
             }
 
         var enemyTotalStrength = req.Enemy.Sum(Combat.StrengthOf);
-        var best = Objectives.ToDictionary(o => o, _ => new Best { Score = [-1e18, -1e18, -1e18, -1e18, -1e18] });
+        var best = new Best { Score = [-1e18, -1e18, -1e18, -1e18, -1e18] };
         var board = new int[req.Own.Length];
         Array.Fill(board, -1);
         // Row preference and front-spill eligibility, computed once: Arrange is the hot loop.
@@ -374,6 +435,11 @@ public static class Solver
             spillOk[i] = true;
         }
 
+        // Defender rule applies only when this fielded set actually contains a squad that
+        // could stand in front (front-preferred, or a spill-eligible support).
+        var frontCapableExists = req.Rows == 2
+            && req.Own.Where((u, i) => prefRow[i] == Combat.FrontRow || spillOk[i]).Any();
+
         var spare = new int[req.Rows];
         foreach (var zone in zones)
             spare[zone / req.Cols]++;
@@ -384,23 +450,24 @@ public static class Solver
         for (var r = 0; r < spare.Length; r++)
             spare[r] = Math.Max(0, spare[r] + 1);
 
+        List<int[]>? history = req.RecordHistory ? [] : null;
         void Consider(int[] candidate)
         {
+            if (frontCapableExists && BackWithoutFront(candidate, req.Cols))
+                return;
             var metrics = EvaluateBoard(req, candidate);
             var penalty = SoftPenalty(req, candidate);
             var kept = KeptCount(req, candidate);
-            foreach (var objective in Objectives)
+            var score = AppendTieBreak(
+                ScoreTuple(metrics, penalty, req.LossWeight, enemyTotalStrength), req.Own, candidate);
+            if (Beats(score, kept, best))
             {
-                var score = ScoreTuple(objective, metrics, penalty, req.LossWeight, enemyTotalStrength);
-                var b = best[objective];
-                if (Beats(score, kept, b))
-                {
-                    b.Score = score;
-                    b.Kept = kept;
-                    b.ZoneByUnit = (int[])candidate.Clone();
-                    b.Metrics = metrics;
-                    b.Penalty = penalty;
-                }
+                best.Score = score;
+                best.Kept = kept;
+                best.ZoneByUnit = (int[])candidate.Clone();
+                best.Metrics = metrics;
+                best.Penalty = penalty;
+                history?.Add((int[])candidate.Clone());
             }
         }
 
@@ -456,24 +523,34 @@ public static class Solver
         Arrange(0, 0);
 
         if (req.LocalSoft)
-            foreach (var objective in Objectives)
-                LocalImprove(req, best[objective], objective, enemyTotalStrength);
+            LocalImprove(req, best, enemyTotalStrength, history);
 
-        var result = new Dictionary<string, PlanCandidate>();
-        foreach (var objective in Objectives)
+        var benched = new List<int>();
+        for (var i = 0; i < req.Own.Length; i++)
+            if (best.ZoneByUnit[i] < 0)
+                benched.Add(req.Own[i].Slot);
+        int[][]? frames = null;
+        if (history != null && history.Count > 0)
         {
-            var b = best[objective];
-            var benched = new List<int>();
-            for (var i = 0; i < req.Own.Length; i++)
-                if (b.ZoneByUnit[i] < 0)
-                    benched.Add(req.Own[i].Slot);
-            result[objective] = new PlanCandidate(objective, b.ZoneByUnit, b.Metrics.Rows, b.Metrics, b.Penalty, benched.ToArray());
+            // Decimate long searches to <= 240 replay frames (keep first and last).
+            if (history.Count <= 240)
+                frames = history.ToArray();
+            else
+            {
+                var stride = (history.Count + 239) / 240;
+                var picked = new List<int[]>();
+                for (var i = 0; i < history.Count; i += stride)
+                    picked.Add(history[i]);
+                if (!ReferenceEquals(picked[^1], history[^1]))
+                    picked.Add(history[^1]);
+                frames = picked.ToArray();
+            }
         }
 
-        return result;
+        return new PlanCandidate(best.ZoneByUnit, best.Metrics.Rows, best.Metrics, best.Penalty, benched.ToArray(), frames);
     }
 
-    private static void LocalImprove(PlacementRequest req, Best best, string objective, float enemyTotalStrength)
+    private static void LocalImprove(PlacementRequest req, Best best, float enemyTotalStrength, List<int[]>? history = null)
     {
         // Hard row discipline, matching Arrange: ranged-like troops never stand in the front
         // row (the Minimise Losses search was sacrificing cheap Sharpshooters as blockers for
@@ -488,6 +565,9 @@ public static class Solver
                 break;
             spillOkLocal[i] = true;
         }
+
+        var frontCapableLocal = req.Rows == 2
+            && req.Own.Where((u, i) => PreferredRow(u) == Combat.FrontRow || spillOkLocal[i]).Any();
 
         bool RowOk(int idx, int zone)
         {
@@ -515,10 +595,13 @@ public static class Solver
                 for (var i = 0; i < candidate.Length; i++)
                     if (!RowOk(i, candidate[i]))
                         return;
+                if (frontCapableLocal && BackWithoutFront(candidate, req.Cols))
+                    return;
                 var metrics = EvaluateBoard(req, candidate);
                 var penalty = SoftPenalty(req, candidate);
                 var kept = KeptCount(req, candidate);
-                var score = ScoreTuple(objective, metrics, penalty, req.LossWeight, enemyTotalStrength);
+                var score = AppendTieBreak(
+                    ScoreTuple(metrics, penalty, req.LossWeight, enemyTotalStrength), req.Own, candidate);
                 var probe = new Best { Score = best.Score, Kept = best.Kept };
                 var betterThanCurrent = bestNeighbour == null
                     ? Beats(score, kept, probe)
@@ -579,72 +662,18 @@ public static class Solver
             best.ZoneByUnit = (int[])bestNeighbour.Clone();
             best.Metrics = bestMetrics!;
             best.Penalty = bestPenalty;
+            history?.Add((int[])best.ZoneByUnit.Clone());
         }
-    }
-
-    /// <summary>
-    /// Commander loadout advisor (v1 heuristic - no published loss formula exists yet):
-    /// cheapest additional assignment from reserve stock to reach a target power for a
-    /// commander's own slots. Prefers surplus types the player has NOT fielded in their own
-    /// army, then highest Power per unit (fewest bodies at risk when the commander takes
-    /// losses). Adding to a type already in the commander's slots costs no extra slot.
-    /// Returns (troop key, count) suggestions in fill order; empty when the target is met.
-    /// </summary>
-    public static List<(int TroopKey, int Count)> SuggestCommanderLoadout(
-        IReadOnlyList<SquadState> reserveStock,
-        IReadOnlyCollection<int> fieldedTroopKeys,
-        IReadOnlyCollection<int> commanderTroopKeys,
-        long currentPower,
-        long targetPower,
-        int freeSlots)
-    {
-        var result = new List<(int TroopKey, int Count)>();
-        if (targetPower <= currentPower)
-            return result;
-        var need = targetPower - currentPower;
-        var need0 = need;
-        var slotsLeft = Math.Max(0, freeSlots);
-        var inCommander = new HashSet<int>(commanderTroopKeys);
-        // Aggregate by troop first (duplicate reserve stacks of one type are one source).
-        var byKey = new Dictionary<int, SquadState>();
-        foreach (var s in reserveStock)
-        {
-            if (s.Count <= 0 || s.Troop.Power <= 0)
-                continue;
-            byKey[s.Troop.Key] = byKey.TryGetValue(s.Troop.Key, out var existing)
-                ? existing with { Count = existing.Count + s.Count }
-                : s;
-        }
-
-        // Tiers: types already in the commander's slots first (they cost no slot), then
-        // surplus types, then fielded types. Within a tier, rank slot-consuming stacks by
-        // DELIVERABLE power (capped at the need) so a scarce slot is never burned on a
-        // tiny stack while a stack that could meet the need sits later in the list;
-        // Power/unit breaks ties (fewest bodies at risk).
-        foreach (var s in byKey.Values
-            .OrderBy(s => inCommander.Contains(s.Troop.Key) ? 0 : fieldedTroopKeys.Contains(s.Troop.Key) ? 2 : 1)
-            .ThenByDescending(s => Math.Min((long)s.Count * s.Troop.Power, need0))
-            .ThenByDescending(s => s.Troop.Power))
-        {
-            if (need <= 0)
-                break;
-            var usesSlot = !inCommander.Contains(s.Troop.Key);
-            if (usesSlot && slotsLeft <= 0)
-                continue;
-            var take = (int)Math.Min(s.Count, (need + s.Troop.Power - 1) / s.Troop.Power);
-            if (usesSlot)
-                slotsLeft--;
-            inCommander.Add(s.Troop.Key);
-            result.Add((s.Troop.Key, take));
-            need -= (long)take * s.Troop.Power;
-        }
-
-        return result;
     }
 
     /// <summary>
     /// Chooses which squads to field from total stock (army + reserves) against an enemy.
-    /// Hill-climb over per-type squad counts, scored by hard-line placement in the given objective.
+    /// Hill-climb over per-type squad counts, scored by hard-line placement under the hybrid objective.
+    /// With deepBudgetMs &gt; 0 the hill-climb result seeds a time-boxed deep search: batches of
+    /// split candidates (systematic neighbours, mutations of the incumbent/elites, random
+    /// restarts) are proxy-screened in parallel, the best few per batch are exact-confirmed,
+    /// and progress (best exact squads so far) is published via <paramref name="progress"/>.
+    /// deepBudgetMs &lt;= 0 keeps the old fast behaviour exactly.
     /// </summary>
     public static SquadState[] ChooseStock(
         SquadState[] stock,
@@ -658,10 +687,12 @@ public static class Solver
         bool capDealt,
         float lossWeight,
         CancellationToken token,
-        string objective = Steady,
         float softLinePenaltyPct = 30,
-        int requiredPower = 0)
+        int requiredPower = 0,
+        int deepBudgetMs = 0,
+        Action<PlannerProgress>? progress = null)
     {
+        var stopwatch = Stopwatch.StartNew();
         if (rows < 2 || cols < 1 || stock.Length == 0)
             return [];
         var capacity = new int[rows];
@@ -710,12 +741,18 @@ public static class Solver
             if (PlansCache.Count > 1024)
                 PlansCache.Clear();
             var plans = PlansCache.GetOrAdd(cacheKey, _ => SolvePlacement(new PlacementRequest(squads, enemy, blockedZone, rows, cols, constants, rounds, capDealt, softLinePenaltyPct, lossWeight, null, LocalSoft: false, LossWeights: weights, Token: token)));
-            var plan = plans.TryGetValue(objective, out var found) ? found : plans[Steady];
+            var plan = plans;
             var penalty = SoftPenalty(new PlacementRequest(squads, enemy, blockedZone, rows, cols, constants, rounds, capDealt, softLinePenaltyPct, lossWeight, null), plan.ZoneByUnit);
-            var objectiveScore = AppendTieBreak(objective,
-                ScoreTuple(objective, plan.Metrics, penalty, lossWeight, enemyTotalStrength), plan.Metrics, squads);
+            var objectiveScore = AppendTieBreak(
+                ScoreTuple(plan.Metrics, penalty, lossWeight, enemyTotalStrength), squads, plan.ZoneByUnit);
             return (WithPowerGate(objectiveScore, FieldedPowerPlaced(squads, plan.ZoneByUnit), requiredPower, enemyPower), squads);
         }
+
+        // Defender rule (planner level): a split that fields anything behind the front row
+        // must also field a front-row squad - a front-preferred part, or back-row overflow
+        // that spills a support into the front. Only when the stock has a front-preferred
+        // type at all: an all-ranged/support stock has no defender to field.
+        var stockHasFrontPref = stock.Any(s => s.Count > 0 && PreferredRow(s) == Combat.FrontRow);
 
         bool Fits(int[] parts)
         {
@@ -747,6 +784,13 @@ public static class Solver
             for (var r = 0; r < rows; r++)
             {
                 if (r != Combat.BackRow && used[r] > capacity[r])
+                    return false;
+            }
+
+            if (rows == 2 && stockHasFrontPref && used[Combat.BackRow] > 0 && used[Combat.FrontRow] == 0)
+            {
+                var spill = used[Combat.BackRow] - capacity[Combat.BackRow];
+                if (spill <= 0)
                     return false;
             }
 
@@ -806,10 +850,14 @@ public static class Solver
                 var squads = Split(neighbours[i]);
                 proxy[i] = (squads.Length == 0
                     ? new[] { -1e18, 0.0 }
-                    : ProxyScore(objective, squads, enemy, rows, cols, blockedZone, constants, rounds, capDealt, lossWeight, enemyTotalStrength, softLinePenaltyPct, requiredPower, enemyPower),
+                    : ProxyScore(squads, enemy, rows, cols, blockedZone, constants, rounds, capDealt, lossWeight, enemyTotalStrength, softLinePenaltyPct, requiredPower, enemyPower, stockTotals),
                     i);
             });
             var gated = requiredPower > 0 || enemyPower > 0;
+            // Proxy ordering is score-only (unstable sort on ties is pre-existing; the
+            // exact-confirm gate governs acceptance). Deterministic fallbacks were tried
+            // and removed in Phase 2 review: generation-order and fewer-troops tie-breaks
+            // both ranked keep-scarce swaps into the confirm cut and stalled the climb.
             Array.Sort(proxy, (a, b) => CompareScore(b.Score, a.Score, gated));
 
             (double[] Score, SquadState[] Squads)? bestNeighbour = null;
@@ -832,6 +880,224 @@ public static class Solver
                 break;
             current = bestNeighbour.Value;
             currentParts = bestParts!;
+        }
+
+        if (deepBudgetMs > 0)
+        {
+            // Deep phase: the hill-climb incumbent seeds a time-boxed search. Candidates are
+            // proxy-screened in parallel batches; only the best few per batch (plus the best
+            // pool overall at the end) pay for the exact placement solve, so thousands of
+            // splits can be looked at in the budget. The incumbent is only ever replaced by an
+            // EXACT score that beats it (or ties it with fewer returned troops - see ConfirmTop),
+            // so deep search can never return a worse plan than the fast search - it can only
+            // find splits the +-1 hill-climb (and its top-2 confirm cut) stalled on. Seeded RNG:
+            // generation order is deterministic; how many batches
+            // fit in the budget is not, and no result depends on an exact batch count.
+            token.ThrowIfCancellationRequested();
+            var rng = new Random(20261215);
+            var gatedDeep = requiredPower > 0 || enemyPower > 0;
+            var exactDone = new HashSet<string> { string.Join(",", currentParts) };
+            var seenParts = new HashSet<string>(exactDone);
+            var elites = new List<(double[] Score, int[] Parts)>();
+            var candidates = 0;
+            var exactConfirmed = 0;
+            var currentTroops = current.Squads.Sum(s => s.Count);
+
+            void Publish(bool isFinal) => progress?.Invoke(
+                new PlannerProgress(current.Squads, candidates, exactConfirmed, stopwatch.ElapsedMilliseconds, isFinal));
+
+            int[] Mutate(int[] from)
+            {
+                var candidate = (int[])from.Clone();
+                var edits = 1 + rng.Next(4);
+                for (var e = 0; e < edits; e++)
+                {
+                    var i = rng.Next(stock.Length);
+                    switch (rng.Next(4))
+                    {
+                        case 0:
+                            candidate[i] = 0;
+                            break;
+                        case 1:
+                            candidate[i] = Math.Min(stock[i].Count, candidate[i] + 1 + rng.Next(2));
+                            break;
+                        case 2:
+                            candidate[i] = Math.Max(0, candidate[i] - 1 - rng.Next(2));
+                            break;
+                        default:
+                            candidate[i] = rng.Next(Math.Min(stock[i].Count, 4) + 1);
+                            break;
+                    }
+                }
+
+                return candidate;
+            }
+
+            int[] RandomRestartParts()
+            {
+                var parts = new int[stock.Length];
+                var used = new int[rows];
+                // Random order keys: stronger types still tend to be considered, capacity rules.
+                var order = Enumerable.Range(0, stock.Length)
+                    .OrderByDescending(i => (long)stock[i].Count * stock[i].Troop.Power * (1 + rng.Next(3)))
+                    .ToArray();
+                foreach (var i in order)
+                {
+                    if (rng.Next(3) == 0)
+                        continue;
+                    var pref = PreferredRow(stock[i]);
+                    var room = capacity[pref] - used[pref];
+                    var want = Math.Min(Math.Min(stock[i].Count, room), 1 + rng.Next(3));
+                    if (want <= 0)
+                        continue;
+                    parts[i] = want;
+                    used[pref] += want;
+                }
+
+                return parts;
+            }
+
+            List<int[]> SystematicNeighbours(int[] from)
+            {
+                var list = new List<int[]>();
+                void AddCandidate(int[] candidate)
+                {
+                    if (Fits(candidate))
+                        list.Add(candidate);
+                }
+
+                for (var i = 0; i < stock.Length; i++)
+                {
+                    foreach (var value in new[] { 0, 1, from[i] + 1, from[i] - 1, from[i] + 2, from[i] - 2 })
+                    {
+                        var candidate = (int[])from.Clone();
+                        candidate[i] = Math.Clamp(value, 0, stock[i].Count);
+                        AddCandidate(candidate);
+                    }
+
+                    for (var j = i + 1; j < stock.Length; j++)
+                    {
+                        var dropBoth = (int[])from.Clone();
+                        dropBoth[i] = 0;
+                        dropBoth[j] = 0;
+                        AddCandidate(dropBoth);
+                        var shiftDown = (int[])from.Clone();
+                        if (shiftDown[j] > 0)
+                        {
+                            shiftDown[i]++;
+                            shiftDown[j]--;
+                            AddCandidate(shiftDown);
+                        }
+
+                        var shiftUp = (int[])from.Clone();
+                        if (shiftUp[i] > 0)
+                        {
+                            shiftUp[i]--;
+                            shiftUp[j]++;
+                            AddCandidate(shiftUp);
+                        }
+                    }
+                }
+
+                return list;
+            }
+
+            void ConfirmTop(List<(double[] Score, int[] Parts)> ranked, int maxConfirm)
+            {
+                var confirmedHere = 0;
+                foreach (var (_, parts) in ranked)
+                {
+                    if (confirmedHere >= maxConfirm)
+                        break;
+                    token.ThrowIfCancellationRequested();
+                    if (!exactDone.Add(string.Join(",", parts)))
+                        continue;
+                    confirmedHere++;
+                    exactConfirmed++;
+                    var exact = ScoreParts(parts);
+                    // Tie-break beyond the exact score: on a saturated fight the placement
+                    // benches unneeded squads, so a 2-squad split and the 1-squad split inside
+                    // it score IDENTICALLY (same placed troops). The returned list is what the
+                    // user is told to move, though - prefer fewer returned troops on an exact
+                    // tie, even though the objective cannot tell them apart.
+                    var exactTroops = exact.Squads.Sum(s => s.Count);
+                    var cmp = CompareScore(exact.Score, current.Score, gatedDeep);
+                    if (cmp > 0 || (cmp == 0 && exactTroops < currentTroops))
+                    {
+                        current = exact;
+                        currentParts = (int[])parts.Clone();
+                        currentTroops = exactTroops;
+                    }
+                }
+            }
+
+            Publish(false);
+            var batchIndex = 0;
+            while (stopwatch.ElapsedMilliseconds < deepBudgetMs)
+            {
+                token.ThrowIfCancellationRequested();
+                var batch = new List<int[]>();
+                if (batchIndex == 0)
+                {
+                    foreach (var candidate in SystematicNeighbours(currentParts))
+                        if (seenParts.Add(string.Join(",", candidate)))
+                            batch.Add(candidate);
+                }
+                else
+                {
+                    var attempts = 0;
+                    while (batch.Count < 250 && attempts++ < 750)
+                    {
+                        var roll = rng.NextDouble();
+                        int[] candidate;
+                        if (roll < 0.55)
+                            candidate = Mutate(currentParts);
+                        else if (roll < 0.8 && elites.Count > 0)
+                            candidate = Mutate(elites[rng.Next(elites.Count)].Parts);
+                        else
+                            candidate = RandomRestartParts();
+                        if (Fits(candidate) && seenParts.Add(string.Join(",", candidate)))
+                            batch.Add(candidate);
+                    }
+                }
+
+                if (batch.Count == 0)
+                    break; // every legal split has been screened: stop early, budget or not
+                var parOptsDeep = new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = Math.Max(1, Math.Min(4, Environment.ProcessorCount / 2)),
+                    CancellationToken = token,
+                };
+                var scored = new (double[] Score, int[] Parts)[batch.Count];
+                Parallel.For(0, batch.Count, parOptsDeep, i =>
+                {
+                    var squads = Split(batch[i]);
+                    scored[i] = (squads.Length == 0
+                        ? new[] { -1e18, 0.0 }
+                        : ProxyScore(squads, enemy, rows, cols, blockedZone, constants, rounds, capDealt, lossWeight, enemyTotalStrength, softLinePenaltyPct, requiredPower, enemyPower, stockTotals),
+                        batch[i]);
+                });
+                candidates += batch.Count;
+                var ranked = scored
+                    .OrderByDescending(x => x.Score, Comparer<double[]>.Create((a, b) => CompareScore(a, b, gatedDeep)))
+                    .Select(x => (x.Score, x.Parts))
+                    .ToList();
+                // Keep the best proxy candidates overall as mutation parents for later batches.
+                var eliteKeys = new HashSet<string>(elites.Select(e => string.Join(",", e.Parts)));
+                foreach (var entry in ranked.Take(10))
+                    if (eliteKeys.Add(string.Join(",", entry.Parts)))
+                        elites.Add(entry);
+                elites.Sort((a, b) => CompareScore(b.Score, a.Score, gatedDeep));
+                if (elites.Count > 16)
+                    elites.RemoveRange(16, elites.Count - 16);
+                ConfirmTop(ranked, 6);
+                Publish(false);
+                batchIndex++;
+            }
+
+            // Final exact check of the best pool the proxy liked and no batch got to confirm.
+            ConfirmTop(elites, 8);
+            Publish(true);
         }
 
         return current.Squads;

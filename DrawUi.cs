@@ -58,29 +58,42 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
         return 0.7f + 0.3f * (1f - (1f - t) * (1f - t));
     }
 
-    public (string Name, RectangleF Rect)[] LastChips { get; private set; } = [];
-
     // Troop filter chip in the army header: cycles All -> Melee -> Ranged -> Support -> Daze.
     // Matching portraits stay bright, everything else dims. Replaces the old R/M/S/D letter
     // boxes on every portrait, which were clutter at a glance.
     public RectangleF? LastFilterChip { get; private set; }
 
-    // Commander (Althea) advisor toggle: clicking her top-strip strength text switches
-    // her loadout guidance ON/OFF. The target-cycle version confused everyone (first
-    // click looked broken) and is gone. When ON, the advisor only ever suggests troops
-    // the current battle plan does not want - your army always has priority, Althea's
-    // army is filled from what is left. When OFF, no suggestion tiles anywhere.
-    public RectangleF? LastAltheaChip { get; private set; }
-    public bool AltheaAdvisorOn { get; private set; }
+    // Battle autoplace: chip under the strategy stack toggles the sequencer in
+    // ConquerorHelper (armed by click, running while it clicks squads into place).
+    public RectangleF? LastAutoplaceChip { get; private set; }
+    public bool AutoplaceArmed { get; private set; }
+    public bool AutoplaceRunning { get; set; }
 
-    public void ToggleAltheaAdvisor() => AltheaAdvisorOn = !AltheaAdvisorOn;
+    public void ToggleAutoplace() => AutoplaceArmed = !AutoplaceArmed;
 
-    // Loss line from the run tracker (e.g. "-3 since 14:02"), set by the plugin's Tick.
-    public string? AltheaLossText { get; set; }
+    public void DisarmAutoplace()
+    {
+        AutoplaceArmed = false;
+        AutoplaceRunning = false;
+    }
+
+    // Screen centre of a battlefield cell (same projection the badges draw at), or null
+    // when the camera is gone. Used by the autoplace sequencer for placement clicks.
+    public Vector2? CellCentre(BattleInfo info, int zone)
+    {
+        if (zone < 0 || game.IngameState.Camera.ConquerorsCamera == null)
+            return null;
+        try
+        {
+            return Geom(info, zone).Centre;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     private static readonly string[] TroopFilters = ["All", "Melee", "Ranged", "Support", "Daze"];
-    private static readonly string[] StrategyDescriptions =
-        ["Wipe enemy, fair trade", "Cheapest wipe in troops", "Most damage dealt", "Fastest wipe", "No squad wiped out"];
     private int _troopFilter;
 
     public void CycleTroopFilter() => _troopFilter = (_troopFilter + 1) % TroopFilters.Length;
@@ -127,9 +140,8 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
 
     public void ClearChips()
     {
-        LastChips = [];
         LastFilterChip = null;
-        LastAltheaChip = null;
+        LastAutoplaceChip = null;
     }
 
     public void DrawBattle(
@@ -137,21 +149,17 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
         ConquerorHelperSettings settings,
         BattleInfo info,
         PlanCandidate plan,
-        string objective,
         long solvedAtTick,
         IReadOnlyList<SquadState> placed,
         (int TroopKey, int Count)? held,
         RectangleF[]? panelRects = null)
     {
-        // The planner's filter chip does not exist in this view; never leave its rect clickable.
-        LastFilterChip = null;
-        LastAltheaChip = null;
+        // The planner's filter chip does not exist in this battle view: drop it (and any stale
+        // autoplace rect) so neither stays clickable. The autoplace chip below re-sets its own.
+        ClearChips();
         // The camera can vanish between the solve and this frame; every projection below needs it.
         if (game.IngameState.Camera.ConquerorsCamera == null)
-        {
-            LastChips = [];
             return;
-        }
         var cols = info.Cols;
         var pop = settings.Animations.Value ? PopScale(solvedAtTick) : 1f;
         var tooltip = TooltipRect();
@@ -201,6 +209,33 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
                 heldRow == null && row == next);
         }
 
+        // Solve replay: ghost markers hop through the recorded improving boards until the
+        // replay window ends, then only the settled badges remain. Squads whose frame zone
+        // already equals the final zone are not drawn (they never visibly moved).
+        if (plan.History is { Length: > 0 } history && settings.Animations.Value)
+        {
+            var age = Environment.TickCount64 - solvedAtTick;
+            var windowMs = Math.Clamp(history.Length * 45, 800, 4500);
+            if (age >= 0 && age < windowMs)
+            {
+                var frameIdx = Math.Min(history.Length - 1, (int)(age * history.Length / windowMs));
+                var frame = history[frameIdx];
+                for (var i = 0; i < frame.Length && i < plan.Rows.Length; i++)
+                {
+                    var fz = frame[i];
+                    if (fz < 0 || fz == plan.Rows[i].Zone)
+                        continue;
+                    var centre = G(fz).Centre;
+                    var tile = new RectangleF(centre.X - 26f, centre.Y - 26f, 52f, 52f);
+                    if (tooltip is { } trGhost && Intersects(tile, trGhost))
+                        continue;
+                    gfx.DrawBox(tile, Color.FromArgb(120, Color.Black), 6f);
+                    gfx.DrawFrame(tile, settings.NextColor.Value, 2);
+                    gfx.DrawText($"{plan.Rows[i].Squad.Slot + 1}", new Vector2(tile.Center.X, tile.Y + 16), settings.NextColor.Value, FontAlign.Center);
+                }
+            }
+        }
+
         // Carrying (click-to-pick-up): curved arrow from the cursor tile edge into the destination badge.
         if (heldRow != null)
         {
@@ -215,7 +250,7 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
         }
 
         DrawPanelTags(gfx, settings, info, plan, next?.Squad.Slot ?? -1, heldRow?.Squad.Slot ?? -1, panelRects, pulsePhase);
-        DrawBattleChipsHere(gfx, settings, objective, panelRects);
+        DrawBattleChipsHere(gfx, settings, panelRects);
         if (settings.ShowBreakdown.Value)
             DrawBreakdown(gfx, settings, info, plan, IsPlacedOk, IsPlaced);
 
@@ -260,21 +295,17 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
         gfx.DrawText(text, new Vector2(rect.X + 10f, rect.Y + 4f), Color.White);
     }
 
-    // Chip geometry depends only on the strategy names, so it is built once.
-    private static readonly float[] ChipWidths = Solver.Objectives.Select(o => 34f + o.Length * 8.5f).ToArray();
-
-    // The strategy selector on its own, for the battle view while a plan is still solving.
-    public void DrawBattleChips(Graphics gfx, ConquerorHelperSettings settings, string objective, RectangleF[]? panelRects = null)
+    // The autoplace chip on its own, for the battle view while a plan is still solving.
+    public void DrawBattleChips(Graphics gfx, ConquerorHelperSettings settings, RectangleF[]? panelRects = null)
     {
         LastFilterChip = null;
-        DrawBattleChipsHere(gfx, settings, objective, panelRects);
+        DrawBattleChipsHere(gfx, settings, panelRects);
     }
 
-    // Battle chips stand vertically just right of the bottom-left unit panel, in the same stack
-    // style as the planner selector. Anchoring to the panel's own rects keeps them clear of the
-    // slots you click to place a squad (bottom-centre covered those) and of the Start Battle
-    // button in the middle of the bottom edge.
-    private void DrawBattleChipsHere(Graphics gfx, ConquerorHelperSettings settings, string objective, RectangleF[]? panelRects)
+    // Autoplace toggle chip ABOVE the battle panel: below the old strategy stack there was
+    // no room (it reached the screen bottom), and the strip above the panel is empty
+    // terrain in every battle. (Strategy chips were scrapped in Phase 2 - one objective.)
+    private void DrawBattleChipsHere(Graphics gfx, ConquerorHelperSettings settings, RectangleF[]? panelRects)
     {
         var screenWidth = game.Window.GetWindowRectangleTimeCache.Width;
         if (screenWidth <= 0)
@@ -283,178 +314,26 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
         if (screenHeight <= 0)
             screenHeight = 1080;
 
-        var stackHeight = Solver.Objectives.Length * 28f + (Solver.Objectives.Length - 1) * 6f;
-        float left;
-        float top;
-        if (panelRects is { Length: > 0 })
-        {
-            left = panelRects.Max(r => r.Right) + 16f;
-            var panelTop = panelRects.Min(r => r.Top);
-            var panelBottom = panelRects.Max(r => r.Bottom);
-            top = panelTop + Math.Max(0f, (panelBottom - panelTop - stackHeight) / 2f);
-        }
-        else
-        {
-            left = screenWidth * 0.28f;
-            top = screenHeight * 0.79f;
-        }
-
-        left = Math.Clamp(left, 8f, Math.Max(8f, screenWidth - ChipWidths.Max() - 8f));
-        top = Math.Clamp(top, 62f, Math.Max(62f, screenHeight - stackHeight - 8f));
-        // The atlas army-summary panel (bottom-centre) can sit exactly where this stack
-        // lands: lift the whole stack above it rather than drawing chips over the panel.
-        if (_reader?.AtlasArmyPanelRect() is { } atlasPanel
-            && Intersects(new RectangleF(left, top, ChipWidths.Max(), stackHeight), atlasPanel))
-        {
-            var lifted = atlasPanel.Top - stackHeight - 12f;
-            if (lifted >= 62f)
-                top = lifted;
-        }
-
-        DrawObjectiveChipsVertical(gfx, settings, objective, left, top);
-    }
-
-    // Vertical stack of the strategy chips, left-aligned like the planner selector.
-    private void DrawObjectiveChipsVertical(Graphics gfx, ConquerorHelperSettings settings, string activeObjective, float left, float top)
-    {
-        const float h = 28f;
-        var chips = new List<(string, RectangleF)>(Solver.Objectives.Length);
-        var y = top;
-        for (var i = 0; i < Solver.Objectives.Length; i++)
-        {
-            var name = Solver.Objectives[i];
-            var rect = new RectangleF(left, y, ChipWidths[i], h);
-            chips.Add((name, rect));
-            var active = name == activeObjective;
-            gfx.DrawBox(rect, Color.FromArgb(210, Color.Black), 7f);
-            gfx.DrawFrame(rect, active ? settings.NextColor.Value : Color.DimGray, active ? 2 : 1);
-            gfx.DrawText(name, new Vector2(rect.Center.X, y + 5), active ? settings.NextColor.Value : Color.White, FontAlign.Center);
-            y += h + 6f;
-        }
-
-        LastChips = chips.ToArray();
+        var apRect = panelRects is { Length: > 0 }
+            ? new RectangleF(panelRects.Min(r => r.Left), panelRects.Min(r => r.Top) - 36f, 170f, 28f)
+            : new RectangleF(screenWidth * 0.28f, screenHeight * 0.79f - 36f, 170f, 28f);
+        apRect = new RectangleF(
+            Math.Clamp(apRect.X, 8f, Math.Max(8f, screenWidth - 178f)),
+            Math.Clamp(apRect.Y, 8f, Math.Max(8f, screenHeight - 36f)), 170f, 28f);
+        LastAutoplaceChip = apRect;
+        var apText = AutoplaceRunning ? "Autoplacing..." : AutoplaceArmed ? "Autoplace ON" : "Autoplace";
+        var apColor = AutoplaceArmed || AutoplaceRunning ? settings.NextColor.Value : Color.Silver;
+        gfx.DrawBox(apRect, Color.FromArgb(215, Color.Black), 7f);
+        gfx.DrawFrame(apRect, AutoplaceArmed || AutoplaceRunning ? settings.NextColor.Value : Color.DimGray,
+            AutoplaceArmed || AutoplaceRunning ? 2 : 1);
+        gfx.DrawText(apText, new Vector2(apRect.Center.X, apRect.Y + 5), apColor, FontAlign.Center);
     }
 
     // Strategy chips in the army header (right of "YOUR ARMY"): the one spot that exists
-    // in every army-window variant - campaign, pre-Althea-quest and post-quest panels all
-    // reshuffle their lower areas, but the header row never moves. (A dropdown version was
+    // in every army-window variant - the lower areas reshuffle between panels, but the
+    // header row never moves. (A dropdown version was
     // tried 2026-12-15 and failed live: its menu dropped over the slots, hover raised the
     // game tooltip, and suppression hid the menu before it could be clicked.)
-    public void DrawPlannerChips(Graphics gfx, ConquerorHelperSettings settings, string activeObjective, bool solving = false,
-        bool carrying = false, ReservePortrait[]? reserves = null, RectangleF? avoid = null)
-    {
-        var window = game.IngameState.IngameUi.ConquerorsArmyWindow;
-        if (window is not { IsVisible: true })
-        {
-            LastChips = [];
-            LastAltheaChip = null;
-            return;
-        }
-        // Tooltip card rect: actual popup if visible, else estimated from the hovered
-        // slot/portrait. Only chips/descriptions actually under the card are hidden; hovering a
-        // portrait elsewhere must not blank the selector. While carrying, the game shows no card,
-        // so nothing is estimated and the selector stays put. The portraits are passed in: this
-        // used to walk the reserve list a second time every frame.
-        var mouse = Input.MousePosition;
-        RectangleF? hovered = null;
-        if (!carrying)
-        {
-            foreach (var t in window.ArmyTroops)
-            {
-                var r = t.GetClientRectCache;
-                if (mouse.X >= r.Left && mouse.X <= r.Right && mouse.Y >= r.Top && mouse.Y <= r.Bottom)
-                {
-                    hovered = r;
-                    break;
-                }
-            }
-
-            if (hovered == null && reserves != null)
-                foreach (var p in reserves)
-                    if (mouse.X >= p.Rect.Left && mouse.X <= p.Rect.Right && mouse.Y >= p.Rect.Top && mouse.Y <= p.Rect.Bottom)
-                    {
-                        hovered = p.Rect;
-                        break;
-                    }
-        }
-
-        var tooltip = TooltipRect() ?? (carrying ? null : hovered is { } hr ? EstimatedTooltipRect(hr) : null);
-
-        // Anything under the tooltip card, or under the split dialog when one is open, stays clean.
-        bool Covered(RectangleF r) =>
-            (tooltip is { } t && Intersects(r, t)) || (avoid is { } a && Intersects(r, a));
-
-        // (History: vertical stack under the slots covered the Althea panel text; a footer
-        // bar under the window looked external; a header dropdown died to slot tooltips.
-        // The header row below is the spot that survives every panel variant.)
-        var wr = window.GetClientRectCache;
-        if (wr.Width <= 0)
-        {
-            LastChips = [];
-            return;
-        }
-
-        // Always-visible strategy chips in ONE header row (tight widths). The dropdown
-        // experiment failed live: its menu dropped over the army slots, hovering a slot
-        // raised the game tooltip, and the suppression that protects that card hid the
-        // menu before anything could be clicked. Header-row chips hover over dead header
-        // space instead, so no tooltip ever covers them. The filter chip follows the row.
-        var chips = new List<(string, RectangleF)>();
-        // Bottom teal frame strip (below the sub-panels, inside the frame): slim chips row
-        // across it, filter after, verdict right-aligned on the same strip (DrawPreplan).
-        // The move line lives on the top strip (user inversion, 2026-12-15).
-        var cx = wr.Left + 16f;
-        var cy = wr.Bottom - 18f;
-        for (var i = 0; i < Solver.Objectives.Length; i++)
-        {
-            var name = Solver.Objectives[i];
-            var w = 18f + name.Length * 8f;
-            var rect = new RectangleF(cx, cy, w, 20);
-            cx += w + 8f;
-            if (Covered(rect))
-                continue;
-            chips.Add((name, rect));
-            var active = name == activeObjective;
-            gfx.DrawBox(rect, Color.FromArgb(215, Color.Black), 7f);
-            gfx.DrawFrame(rect, active ? settings.NextColor.Value : Color.DimGray, active ? 2 : 1);
-            gfx.DrawText(name, new Vector2(rect.Center.X, cy + 2), active ? settings.NextColor.Value : Color.White, FontAlign.Center);
-        }
-
-        LastChips = chips.ToArray();
-
-        // Althea's assigned strength on the top strip's free right side (same line as the
-        // move text): her troops sit outside the planner stock (moved out of Reserves),
-        // so this is the only place they surface in the planner view.
-        long altheaPower = 0;
-        var altheaCount = 0;
-        var altheaSlotsDraw = _reader?.ReadAltheaSlots() ?? [];
-        foreach (var asl in altheaSlotsDraw)
-            if (asl.Troop is { } at)
-            {
-                altheaPower += (long)at.Power * asl.Count;
-                altheaCount += asl.Count;
-            }
-
-        LastAltheaChip = null;
-        if (altheaSlotsDraw.Length > 0)
-        {
-            // A proper button chip (same styling as the strategy chips): gold frame while
-            // ON so the toggle state reads at a glance. Click toggles the advisor.
-            var aText = $"Althea {altheaPower:N0} ({altheaCount}) [{(AltheaAdvisorOn ? "ON" : "OFF")}]"
-                + (AltheaLossText != null ? $" {AltheaLossText}" : "");
-            var aRectW = gfx.MeasureText(aText).X + 20f;
-            var aRect = new RectangleF(wr.Right - 42f - aRectW, wr.Top + 1f, aRectW, 22f);
-            if (!Covered(aRect))
-            {
-                LastAltheaChip = aRect;
-                gfx.DrawBox(aRect, Color.FromArgb(215, Color.Black), 7f);
-                gfx.DrawFrame(aRect, AltheaAdvisorOn ? settings.NextColor.Value : Color.DimGray, AltheaAdvisorOn ? 2 : 1);
-                gfx.DrawText(aText, new Vector2(aRect.Center.X, aRect.Y + 3),
-                    AltheaAdvisorOn ? settings.NextColor.Value : Color.Silver, FontAlign.Center);
-            }
-        }
-    }
-
     private static RectangleF BadgeRect(UnitRow row, Vector2 centre, ConquerorHelperSettings settings, float pop) =>
         new(centre.X - 140f * pop, centre.Y - 39f * pop, 280f * pop, 78f * pop);
 
@@ -640,7 +519,7 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
         }
 
         var label = TroopFilterLabels[_troopFilter];
-        var chipX = LastChips.Length > 0 ? LastChips[^1].Rect.Right + 12f : wr.Left + 16f;
+        var chipX = wr.Left + 16f;
         var rect = new RectangleF(chipX, wr.Bottom - 18f, 26f + label.Length * 8f, 20f);
         // Never scribble over the split dialog or the troop card, and never leave a live
         // click rect for a chip that is not on screen.
@@ -773,7 +652,7 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
 
         if (benched.Count > 0)
             lines.Add(("[bench] ", "bench", string.Join(", ", benched)));
-        lines.Add(("", "tot", $"Totals ({plan.Objective}): dealt to enemy {plan.Metrics.CappedDealt:0} HP · we lose {plan.Metrics.LostStrength:0} HP ({plan.Metrics.LostTroopsWeighted:0.0} troops weighted)"));
+        lines.Add(("", "tot", $"Totals: dealt to enemy {plan.Metrics.CappedDealt:0} HP · we lose {plan.Metrics.LostStrength:0} HP ({plan.Metrics.LostTroopsWeighted:0.0} troops weighted)"));
 
         var origin = new Vector2(24, 76);
         {
@@ -810,11 +689,12 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
         RectangleF? attackButton,
         SplitInfo? split,
         (int TroopKey, int Count)? held,
-        string objective,
         bool solving,
         IReadOnlyCollection<int> changedSlots,
         long changedAtTick,
-        RectangleF? splitRectIn = null)
+        RectangleF? splitRectIn = null,
+        int solvingCandidates = 0,
+        double solvingSeconds = 0)
     {
         // Keep-clear rect for whichever split popup is open: the confirmation window (reserve
         // splits, rect hoisted from the reader so it is read once per Render, not twice) or the
@@ -862,7 +742,6 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
 
         // Carrying a squad: the game shows no troop card, so no overlay has to step aside for one.
         // The split dialog, when open, is a modal over the roster: chips under it stay clean too.
-        DrawPlannerChips(gfx, settings, objective, solving, carrying: held != null, reserves, avoid: splitRect);
         DrawTroopFilterChip(gfx, settings, splitRect);
         // Worded verdict right-aligned on the bottom teal strip (same line as chips + filter):
         // below required / too weak / thin margin (<125%) / stronger. While solving it
@@ -873,7 +752,11 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
             Color verdictColor;
             if (solving)
             {
-                verdictText = "Updating plan...";
+                // Deep search publishes its best-so-far count while it runs; the plan tiles on
+                // screen are already that live candidate, this line just says how far it is.
+                verdictText = solvingCandidates > 0
+                    ? $"Deep search: {solvingCandidates:N0} setups tried ({solvingSeconds:0} s)..."
+                    : "Updating plan...";
                 verdictColor = settings.NextColor.Value;
             }
             else
@@ -930,9 +813,6 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
         {
             var mousePos = Input.MousePosition;
             var tooltip = TooltipRect();
-            // Read once here (cached in the reader): the tooltip estimate below must also
-            // cover hovering HER slots, and the advisor block later reuses this snapshot.
-            var altheaSlotsNow = _reader?.ReadAltheaSlots() ?? [];
             if (tooltip == null && held == null)
             {
                 RectangleF? hovered = null;
@@ -941,11 +821,6 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
                 if (hovered == null)
                     foreach (var p in reserves)
                         if (Inside(p.Rect, mousePos)) { hovered = p.Rect; break; }
-                if (hovered == null)
-                    foreach (var asl in altheaSlotsNow)
-                        // Empty commander slots have no troop card to anticipate - only
-                        // occupied slots may trigger the estimated tooltip (user bug report).
-                        if (asl.Troop != null && Inside(asl.Rect, mousePos)) { hovered = asl.Rect; break; }
                 if (hovered is { } hr)
                     tooltip = EstimatedTooltipRect(hr);
             }
@@ -1010,84 +885,6 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
                 : -1;
             // The lit move: the one in hand while carrying, otherwise the next pending move.
             var focusIdx = heldMatchIdx >= 0 ? heldMatchIdx : nextPending;
-
-            // Commander (Althea) loadout suggestion, only while toggled ON: from RESERVE-ONLY
-            // stock (total stock minus fielded army), and ONLY types the current battle plan
-            // does not want - your army always has priority, hers is filled from leftovers.
-            // Computed once per frame while ON.
-            // altheaSlotsNow: hoisted above tooltip estimation (also feeds the estimator).
-            var altheaSuggest = new Dictionary<int, int>();
-            var altheaSuggestOrder = new List<int>();
-            if (AltheaAdvisorOn)
-            {
-                long altheaNow = 0;
-                var altheaKeys = new HashSet<int>();
-                var freeAlthea = 0;
-                foreach (var asl in altheaSlotsNow)
-                {
-                    if (asl.Troop is { } at)
-                    {
-                        altheaNow += (long)at.Power * asl.Count;
-                        altheaKeys.Add(at.Key);
-                    }
-                    else
-                        freeAlthea++;
-                }
-
-                var armyByKey = new Dictionary<int, int>();
-                var fieldedKeys = new HashSet<int>();
-                foreach (var a in info.Management.Army)
-                {
-                    armyByKey[a.Troop.Key] = armyByKey.GetValueOrDefault(a.Troop.Key) + a.Count;
-                    fieldedKeys.Add(a.Troop.Key);
-                }
-
-                var pendingKeys = new HashSet<int>();
-                foreach (var pi in pending)
-                    pendingKeys.Add(chosen[pi].Troop.Key);
-
-                var reserveOnly = new List<SquadState>();
-                foreach (var stk in info.Management.Stock)
-                {
-                    if (pendingKeys.Contains(stk.Troop.Key))
-                        continue;
-                    var rc = stk.Count - armyByKey.GetValueOrDefault(stk.Troop.Key);
-                    if (rc > 0)
-                        reserveOnly.Add(new SquadState(stk.Troop, rc, -1, 1, 0));
-                }
-
-                foreach (var (key, count) in Solver.SuggestCommanderLoadout(
-                    reserveOnly, fieldedKeys, altheaKeys, altheaNow, altheaNow + 1000000, freeAlthea))
-                {
-                    altheaSuggest[key] = count;
-                    altheaSuggestOrder.Add(key);
-                }
-            }
-
-            // Suggested assignments mapped to HER slot numbers (9-16, continuing your army's
-            // 1-8): reserve tiles and her slot tiles show the same number+colour, so a stack
-            // can be traced to its destination slot. (Counts were tried first - they read as
-            // noise against the game's own count labels on occupied slots.)
-            var altheaSlotNoByKey = new Dictionary<int, int>();
-            if (altheaSuggest.Count > 0)
-            {
-                for (var si = 0; si < altheaSlotsNow.Length; si++)
-                    if (altheaSlotsNow[si].Troop is { } at && altheaSuggest.ContainsKey(at.Key)
-                        && !altheaSlotNoByKey.ContainsKey(at.Key))
-                        altheaSlotNoByKey[at.Key] = si + 9;
-                var nextEmpty = 0;
-                foreach (var key in altheaSuggestOrder)
-                {
-                    if (altheaSlotNoByKey.ContainsKey(key))
-                        continue;
-                    while (nextEmpty < altheaSlotsNow.Length && altheaSlotsNow[nextEmpty].Troop != null)
-                        nextEmpty++;
-                    if (nextEmpty >= altheaSlotsNow.Length)
-                        break;
-                    altheaSlotNoByKey[key] = nextEmpty + 9;
-                    nextEmpty++;
-                }
-            }
 
             var clipRect = game.IngameState.IngameUi.ConquerorsArmyWindow?.ReserveList?.GetClientRectCache;
 
@@ -1404,9 +1201,7 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
                 {
                     var filterMatch = _troopFilter != 0
                         && stockDefs.TryGetValue(portrait.TroopKey, out var sd0) && MatchesFilter(sd0);
-                    // Althea-suggested stacks stay LIGHT while her advisor is on (same
-                    // light/dark system as planner-wanted stacks); everything else fades.
-                    if (!filterMatch && !altheaSuggest.ContainsKey(portrait.TroopKey))
+                    if (!filterMatch)
                         gfx.DrawBox(portrait.Rect, Color.FromArgb(165, Color.Black));
                 }
 
@@ -1417,27 +1212,6 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
                     else if (_troopFilter != 0)
                         gfx.DrawFrame(portrait.Rect, Color.White, 2);
                 }
-                // Althea suggestion tile (top-right, clear of the planner tiles at top-left):
-                // her SLOT NUMBER for this stack (9-16, colour-matched on her slot itself) -
-                // pick the stack up and drop it on the slot with the same number/colour.
-                // MUST sit above the matches==0 continue below: her pool is exactly the
-                // plan-unused stacks, which that continue would otherwise skip entirely.
-                if (altheaSlotNoByKey.TryGetValue(portrait.TroopKey, out var slotNo)
-                    && altheaSuggest.TryGetValue(portrait.TroopKey, out var wantCnt)
-                    && portrait.Count >= wantCnt)
-                {
-                    var ord = altheaSuggestOrder.IndexOf(portrait.TroopKey);
-                    var tc = pairColors[Math.Max(0, ord) % pairColors.Length];
-                    var atile = new RectangleF(portrait.Rect.Right - 30, portrait.Rect.Y + 2, 26, 26);
-                    if (!(clip is { } c3 && !Inside(c3, atile.Center)))
-                    {
-                        gfx.DrawFrame(portrait.Rect, tc, ord == 0 ? 2 : 1);
-                        gfx.DrawBox(atile, Color.FromArgb(210, Color.Black), 4f);
-                        gfx.DrawFrame(atile, tc, ord == 0 ? 2 : 1);
-                        gfx.DrawText($"{slotNo}", new Vector2(atile.Center.X, atile.Y + 3), tc, FontAlign.Center);
-                    }
-                }
-
                 if (matches.Count == 0)
                 {
                     if (isHeldPortrait)
@@ -1473,35 +1247,6 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
                     gfx.DrawText($"{chosenSlots[mi] + 1}", new Vector2(tile.Center.X, tile.Y + (tileSize - 20f) / 2f), tc, FontAlign.Center);
                 }
 
-            }
-
-            // Althea loadout tiles ON her slots (slot-attached only - no boxes over her
-            // panel): each assigned slot shows its own number (9-16). Lookup is by the
-            // precomputed slot-number map, so suppressing a hovered slot can never shift
-            // the numbering of the others (reserve tiles use the same map).
-            if (altheaSuggest.Count > 0)
-            {
-                var keyBySlotNo = new Dictionary<int, int>();
-                foreach (var kv in altheaSlotNoByKey)
-                    keyBySlotNo[kv.Value] = kv.Key;
-                for (var si = 0; si < altheaSlotsNow.Length; si++)
-                {
-                    if (!keyBySlotNo.TryGetValue(si + 9, out var slotKey))
-                        continue;
-                    var asl = altheaSlotsNow[si];
-                    if (asl.Rect.Width <= 0)
-                        continue;
-                    if ((held == null && Inside(asl.Rect, mousePos))
-                        || (tooltip is { } trAsl && Intersects(asl.Rect, trAsl))
-                        || (splitRect is { } ssAsl && Intersects(asl.Rect, ssAsl)))
-                        continue;
-                    var ord = altheaSuggestOrder.IndexOf(slotKey);
-                    var tc = pairColors[Math.Max(0, ord) % pairColors.Length];
-                    var stile = new RectangleF(asl.Rect.X + 4, asl.Rect.Y + 4, 26, 26);
-                    gfx.DrawBox(stile, Color.FromArgb(210, Color.Black), 4f);
-                    gfx.DrawFrame(stile, tc, ord == 0 ? 2 : 1);
-                    gfx.DrawText($"{si + 9}", new Vector2(stile.Center.X, stile.Y + 3), tc, FontAlign.Center);
-                }
             }
 
             // Guides on top of everything: each pending move curves from where that squad sits now
@@ -1558,8 +1303,7 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
                 var heldName = info.Management.Stock.FirstOrDefault(s => s.Troop.Key == heldInfo.TroopKey)?.Troop.Name
                                ?? info.Management.Army.FirstOrDefault(a => a.Troop.Key == heldInfo.TroopKey)?.Troop.Name
                                ?? "";
-                var number = matchIdx >= 0 ? $"{chosenSlots[matchIdx] + 1}"
-                    : altheaSlotNoByKey.TryGetValue(heldInfo.TroopKey, out var heldAltheaNo) ? $"{heldAltheaNo}" : "";
+                var number = matchIdx >= 0 ? $"{chosenSlots[matchIdx] + 1}" : "";
                 // While the split dialog is open it owns the screen (and the cursor is on its
                 // slider): no carry arrow or pill over it, the "Select N" prompt is the guidance.
                 // The arrow starts AT the cursor (12px toward the destination) and marches
@@ -1574,28 +1318,6 @@ public sealed class DrawUi(GameController game, GameReader? reader = null)
                     DrawFlowArrow(gfx, start, EdgeToward(destRect, mouse),
                         focusColor, settings.Animations.Value, 3f, tooltip);
                 }
-                else if (splitRect == null && matchIdx < 0
-                    && altheaSlotNoByKey.TryGetValue(heldInfo.TroopKey, out var aSlotNo))
-                {
-                    // Carrying an Althea-suggested stack: same animated line, to HER slot.
-                    var aIdx = aSlotNo - 9;
-                    if (aIdx >= 0 && aIdx < altheaSlotsNow.Length && altheaSlotsNow[aIdx].Rect.Width > 0)
-                    {
-                        var aRect = altheaSlotsNow[aIdx].Rect;
-                        if (tooltip is not { } trAltheaCarry || !Intersects(aRect, trAltheaCarry))
-                        {
-                            var ord = altheaSuggestOrder.IndexOf(heldInfo.TroopKey);
-                            var tc = pairColors[Math.Max(0, ord) % pairColors.Length];
-                            var destCentre = new Vector2(aRect.Center.X, aRect.Center.Y);
-                            var dir = destCentre - mouse;
-                            var dirLen = dir.Length();
-                            var start = dirLen > 1f ? mouse + dir / dirLen * 12f : mouse;
-                            DrawFlowArrow(gfx, start, EdgeToward(aRect, mouse),
-                                tc, settings.Animations.Value, 3f, tooltip);
-                        }
-                    }
-                }
-
                 if (splitRect == null)
                     DrawCarryTile(gfx, settings, mouse, number, heldName);
             }

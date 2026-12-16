@@ -177,7 +177,7 @@ internal static class HouseRows
         var textPos = new Vector2N(start.X + valueRight - textSize.X, start.Y + (h - lineH) * 0.5f);
         bool editing = _editingSliderId == id;
 
-        if (!editing && ImGui.IsMouseHoveringRect(textPos - new Vector2N(6f, 3f), textPos + textSize + new Vector2N(6f, 3f))
+        if (!editing && !disabled && ImGui.IsMouseHoveringRect(textPos - new Vector2N(6f, 3f), textPos + textSize + new Vector2N(6f, 3f))
             && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
         {
             _editingSliderId = id;

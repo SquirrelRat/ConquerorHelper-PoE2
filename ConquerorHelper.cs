@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows.Forms;
 using ExileCore2;
 using RectangleF = ExileCore2.Shared.RectangleF;
 
@@ -21,12 +24,11 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
     private readonly HashSet<string> _logged = new();
 
     private BattleInfo? _battle;
-    private IReadOnlyDictionary<string, PlanCandidate>? _plans;
+    private PlanCandidate? _plans;
     private string? _plansKey;
-    private string? _planObjective;
     private long _solvedAtTick;
     private string? _battleKey;
-    private Task<IReadOnlyDictionary<string, PlanCandidate>>? _solving;
+    private Task<PlanCandidate>? _solving;
     private string? _solvingKey;
     private CancellationTokenSource? _cancelSolving;
     private string? _solveFaultKey;
@@ -63,12 +65,19 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
     private string? _choosingKey;
     private CancellationTokenSource? _cancelChoosing;
 
+    // Deep planner search best-so-far, published by the worker via one reference swap (atomic):
+    // the render/tick side reads the whole snapshot object, never a half-written set of fields.
+    // _liveShownFor is the snapshot last turned into _chosen/_chosenSlots on the main thread.
+    private PlannerProgress? _live;
+    private PlannerProgress? _liveShownFor;
+
     private bool _auditPending;
     private bool _auditStarted;
     private Dictionary<int, int> _auditBefore = new();
     private float _auditPredictedLost;
     private float _auditPredictedDealt;
     private string _auditKey = "";
+
     private long _battleNullSince;
 
     private (int TroopKey, int Count)? _heldCache;
@@ -104,25 +113,83 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
     private int _carryCount;
     private bool _mouseWasDown;
 
-    // Althea run tracker: baseline snapshot of her slot counts, diffed against later
-    // readings to report troops lost since baseline (no published loss formula exists -
-    // this learns rates from the player's own expeditions). Persisted to
-    // ConfigDirectory/althea_baseline.json; all file IO runs on workers.
-    private Dictionary<int, int> _altheaBaseline = new();
-    private DateTime _altheaBaselineAt = DateTime.MinValue;
-    private volatile bool _altheaLoaded;
-    private long _altheaNextCheckAt;
-    private Task _altheaWriteChain = Task.CompletedTask;
+    // Battle autoplace sequencer: a throttled queue of move/click steps (pick squad up
+    // from its panel slot, click its planned cell), verifying each placement landed
+    // before continuing. Aborts on user mouse grab, phase change, or verify timeout.
+    // Phase: 0 = move cursor, 1 = button down, 2 = button up. Down/up are separate
+    // sequencer steps a tick apart so the game reliably sees the press (an instant
+    // down+up in one call can fall between two game frames and never register).
+    private struct AutoStep
+    {
+        public Vector2 Point;
+        public int Phase;
+        public SquadState? Squad;
+        public int Zone;
+    }
 
-    private string AltheaBaselinePath =>
-        System.IO.Path.Combine(ConfigDirectory, "althea_baseline.json");
+    private static class MouseOut
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MOUSEINPUT
+        {
+            public int dx;
+            public int dy;
+            public uint mouseData;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct INPUT
+        {
+            public uint type;
+            public MOUSEINPUT mi;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        private const uint LeftDownFlag = 0x0002;
+        private const uint LeftUpFlag = 0x0004;
+
+        public static void Down() => Send(LeftDownFlag);
+
+        public static void Up() => Send(LeftUpFlag);
+
+        private static void Send(uint flags) =>
+            SendInput(1, [new INPUT { type = 0, mi = new MOUSEINPUT { dwFlags = flags } }], Marshal.SizeOf<INPUT>());
+    }
+
+    // List used as a front-insert queue: a move step transforms into its down/up steps
+    // AT THE FRONT. (Queue.Enqueue would append them behind every remaining step and
+    // execute duplicates after the last placement - the end-of-run click loop.)
+    private readonly List<AutoStep> _autoQueue = new();
+    private long _autoNextAt;
+    private Vector2 _autoCmdPos;
+    private bool _autoHasCmd;
+    private long _autoSentAt;
+    private bool _autoVerifying;
+    private bool _autoButtonDown;
+    private SquadState? _autoVerifySquad;
+    private int _autoVerifyZone = -1;
+    private long _autoVerifyUntil;
+    private int _autoVerifyTries;
+    // Squads verified placed this run: never re-queued even if the placement read lags
+    // or disagrees afterwards (that mismatch looped the last squad forever). Keyed by
+    // squad identity (troop+count), not zone: placements re-trigger solves whose tied
+    // zones can shuffle between solves, and keying by zone chased that moving target.
+    private readonly HashSet<(int TroopKey, int Count)> _autoDone = new();
+    // Plan snapshot frozen at run start: the live plan keeps re-solving as placements
+    // land (BattleKey includes Placed), so following it chases shuffled tied zones.
+    private PlanCandidate? _autoPlan;
+
+    private long _autoGrabSince;
 
     public override bool Initialise()
     {
         _reader = new GameReader(GameController, Fail);
         _ui = new DrawUi(GameController, _reader);
-        _altheaLoaded = false;
-        _ = Task.Run(LoadAltheaBaseline);
         return true;
     }
 
@@ -141,7 +208,6 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
         _battle = null;
         _plans = null;
         _plansKey = null;
-        _planObjective = null;
         _battleKey = null;
         _solveFaultKey = null;
         _preplan = null;
@@ -155,7 +221,7 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
         _lastSlots = null;
         _changedSlots.Clear();
         _changedAtTick = 0;
-        _altheaNextCheckAt = 0;
+        CancelAutoplace();
         _armyLayoutSig = null;
         _heldCache = null;
         _heldNextTick = 0;
@@ -216,7 +282,7 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
             UpdateBattlePower();
             UpdateDragAndHeld();
             UpdatePreplan();
-            TickAltheaTracker();
+            TickAutoplace();
             UpdateAudit();
         }
         catch (Exception e)
@@ -227,126 +293,281 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
         }
     }
 
-    private void LoadAltheaBaseline()
+    private void CancelAutoplace()
     {
-        try
+        // Never leave the synthetic button held: a cancel between Down and Up steps
+        // would otherwise stick the mouse button down indefinitely.
+        if (_autoButtonDown)
         {
-            var path = AltheaBaselinePath;
-            if (System.IO.File.Exists(path))
-            {
-                var text = System.IO.File.ReadAllText(path);
-                var atIdx = text.IndexOf("\"at\":\"", StringComparison.Ordinal);
-                var countsIdx = text.IndexOf("\"counts\":{", StringComparison.Ordinal);
-                if (atIdx >= 0 && countsIdx > atIdx)
-                {
-                    var atStart = atIdx + 6;
-                    var atEnd = text.IndexOf('"', atStart);
-                    var atText = text[atStart..atEnd];
-                    var counts = new Dictionary<int, int>();
-                    var body = text[(countsIdx + 10)..];
-                    var close = body.IndexOf('}');
-                    if (close > 0)
-                        body = body[..close];
-                    foreach (var part in body.Split(',', StringSplitOptions.RemoveEmptyEntries))
-                    {
-                        var kv = part.Split(':');
-                        if (kv.Length == 2
-                            && int.TryParse(kv[0].Trim('"', ' '), out var key)
-                            && int.TryParse(kv[1].Trim(), out var val))
-                            counts[key] = val;
-                    }
+            MouseOut.Up();
+            _autoButtonDown = false;
+        }
 
-                    if (counts.Count > 0 && DateTime.TryParse(atText, out var at))
-                    {
-                        _altheaBaseline = counts;
-                        _altheaBaselineAt = at;
-                    }
+        _autoQueue.Clear();
+        _autoDone.Clear();
+        _autoPlan = null;
+        _autoVerifying = false;
+        _autoVerifySquad = null;
+        _autoVerifyZone = -1;
+        _autoVerifyTries = 0;
+        _autoHasCmd = false;
+        _autoGrabSince = 0;
+        _ui?.DisarmAutoplace();
+    }
+
+    private bool AutoVerifyPlaced()
+    {
+        if (_battle == null || _autoVerifySquad == null)
+            return false;
+        var cols = _battle.Cols;
+        foreach (var p in _battle.Placed)
+            if (p.Troop.Key == _autoVerifySquad.Troop.Key && p.Count == _autoVerifySquad.Count
+                && p.Row * cols + p.Col == _autoVerifyZone)
+                return true;
+        return false;
+    }
+
+    // Builds the click queue from the current plan: for every squad not already correctly
+    // placed, pick it up at its panel slot and click its planned cell. False = not ready
+    // yet (plan/panel/cells unavailable), retry shortly instead of disarming.
+    private bool BuildAutoQueue()
+    {
+        if (_autoPlan == null)
+        {
+            if (_battle == null || _plans == null)
+            {
+                Fail("autoplace: no plan ready");
+                return false;
+            }
+
+            _autoPlan = _plans;
+        }
+
+        var plan = _autoPlan;
+
+        var panelRects = _reader.ReadBattlePanelRects();
+        if (panelRects == null)
+        {
+            Fail("autoplace: battle panel rects unavailable");
+            return false;
+        }
+        var cols = _battle.Cols;
+        var queue = new Queue<AutoStep>();
+        foreach (var row in plan.Rows)
+        {
+            if (row.Zone < 0)
+                continue;
+            var ok = false;
+            foreach (var p in _battle.Placed)
+                if (p.Troop.Key == row.Squad.Troop.Key && p.Count == row.Squad.Count
+                    && p.Row * cols + p.Col == row.Zone)
+                {
+                    ok = true;
+                    break;
+                }
+
+            if (ok || _autoDone.Contains((row.Squad.Troop.Key, row.Squad.Count)))
+                continue;
+            if (row.Squad.Slot < 0 || row.Squad.Slot >= panelRects.Length)
+            {
+                Fail($"autoplace: {row.Squad.Troop.Name} has no panel slot");
+                return false;
+            }
+
+            if (_ui.CellCentre(_battle, row.Zone) is not { } cell)
+            {
+                Fail($"autoplace: cell for {row.Squad.Troop.Name} unavailable");
+                return false;
+            }
+
+            var pickRect = panelRects[row.Squad.Slot];
+            var pick = new Vector2(pickRect.Center.X, pickRect.Center.Y);
+            // Only Phase-0 (move) steps are queued; execution expands each into
+            // down/up at the front of the list (see TickAutoplace).
+            queue.Enqueue(new AutoStep { Point = pick, Phase = 0, Squad = row.Squad, Zone = -1 });
+            queue.Enqueue(new AutoStep { Point = cell, Phase = 0, Squad = row.Squad, Zone = row.Zone });
+        }
+
+        foreach (var step in queue)
+            _autoQueue.Add(step);
+        if (queue.Count > 0)
+            Fail($"autoplace: queued {queue.Count} steps");
+        return true;
+    }
+
+    // Queues a fresh pickup+place for one squad: used by the verify retry, so the panel
+    // slot and battle cell are re-read instead of reusing rects from when the run started.
+    private bool QueueMove(SquadState squad, int zone)
+    {
+        if (_battle == null || squad.Slot < 0)
+            return false;
+        var panelRects = _reader.ReadBattlePanelRects();
+        if (panelRects == null || squad.Slot >= panelRects.Length)
+            return false;
+        if (_ui.CellCentre(_battle, zone) is not { } cell)
+            return false;
+        var pickRect = panelRects[squad.Slot];
+        var pick = new Vector2(pickRect.Center.X, pickRect.Center.Y);
+        // Front-insert in reverse: the pickup runs first, then the cell click.
+        _autoQueue.Insert(0, new AutoStep { Point = cell, Phase = 0, Squad = squad, Zone = zone });
+        _autoQueue.Insert(0, new AutoStep { Point = pick, Phase = 0, Squad = squad, Zone = -1 });
+        return true;
+    }
+
+    private void TickAutoplace()
+    {
+        // Hotkey toggle (default F3, configurable in settings): PressedOnce is the node's own
+        // edge detection. It CONSUMES the press, so it is evaluated once and the battle check
+        // comes after: pressing F3 a moment before the battle object is read used to lose the
+        // press. Each press logs its outcome, so "F3 does nothing" can be told apart from
+        // "F3 never arrives" in the HUD log.
+        if (Settings.AutoplaceKey.PressedOnce())
+        {
+            if (_battle != null)
+            {
+                _ui.ToggleAutoplace();
+                if (!_ui.AutoplaceArmed)
+                    CancelAutoplace();
+                else
+                    _autoNextAt = Environment.TickCount64 + 300; // let the panel settle first
+                LogMessage($"{Name}: autoplace hotkey -> {(_ui.AutoplaceArmed ? "ON" : "OFF")}", 10);
+            }
+            else
+                LogMessage($"{Name}: autoplace hotkey pressed, but no battle placement is active", 10);
+        }
+
+        if (!_ui.AutoplaceArmed)
+        {
+            _ui.AutoplaceRunning = false;
+            _autoGrabSince = 0;
+            return;
+        }
+
+        if (_battle == null)
+        {
+            CancelAutoplace();
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        // User grabbed the mouse - but only SUSTAINED deviation counts (400ms beyond
+        // 60px). An accidental nudge that comes back, or a brief brush past the cursor,
+        // must not kill the run; the next move step reasserts position anyway. Clicking
+        // the Autoplace chip again remains the instant deliberate stop.
+        if (_autoHasCmd && now - _autoSentAt > 90)
+        {
+            var mp = _reader.MousePosition;
+            if ((mp - _autoCmdPos).Length() > 60f)
+            {
+                if (_autoGrabSince == 0)
+                    _autoGrabSince = now;
+                else if (now - _autoGrabSince > 400)
+                {
+                    Fail("autoplace: mouse moved by user, stopped");
+                    CancelAutoplace();
+                    return;
                 }
             }
-        }
-        catch
-        {
-            // Corrupt/missing baseline: the next tracker check recaptures one.
+            else
+                _autoGrabSince = 0;
         }
 
-        _altheaLoaded = true;
-    }
-
-    private void CaptureAltheaBaseline(Dictionary<int, int> current)
-    {
-        _altheaBaseline = new Dictionary<int, int>(current);
-        _altheaBaselineAt = DateTime.Now;
-        var sb = new System.Text.StringBuilder();
-        sb.Append("{\"at\":\"").Append(_altheaBaselineAt.ToString("yyyy-MM-ddTHH:mm:ss")).Append("\",\"counts\":{");
-        var first = true;
-        foreach (var kv in _altheaBaseline)
+        if (_autoVerifying)
         {
-            if (!first)
-                sb.Append(',');
-            first = false;
-            sb.Append('"').Append(kv.Key).Append("\":").Append(kv.Value);
-        }
-
-        sb.Append("}}");
-        var json = sb.ToString();
-        var path = AltheaBaselinePath;
-        var dir = ConfigDirectory;
-        // Serialised through a task chain: rapid recaptures can never land out of order.
-        _altheaWriteChain = _altheaWriteChain.ContinueWith(_ =>
-        {
-            try
+            if (AutoVerifyPlaced())
             {
-                System.IO.Directory.CreateDirectory(dir);
-                System.IO.File.WriteAllText(path, json);
+                if (_autoVerifySquad != null)
+                {
+                    _autoDone.Add((_autoVerifySquad.Troop.Key, _autoVerifySquad.Count));
+                    Fail($"autoplace: placed {_autoVerifySquad.Troop.Name}");
+                }
+
+                _autoVerifying = false;
+                _autoVerifySquad = null;
+                _autoVerifyZone = -1;
+                _autoVerifyTries = 0;
             }
-            catch
+            else if (now >= _autoVerifyUntil)
             {
-                // Persistence is best-effort; the in-memory baseline still tracks this session.
+                // A click that missed (panel still settling, slot rect moved, game dropped
+                // the press) used to kill the whole run and leave everything after it
+                // unplaced. Requeue the same squad with FRESH geometry a couple of times
+                // first; only a squad that keeps failing stops the run.
+                var retrySquad = _autoVerifySquad;
+                var retryZone = _autoVerifyZone;
+                _autoVerifying = false;
+                _autoVerifySquad = null;
+                _autoVerifyZone = -1;
+                if (retrySquad != null && _autoVerifyTries < 2 && QueueMove(retrySquad, retryZone))
+                {
+                    _autoVerifyTries++;
+                    Fail($"autoplace: retry {_autoVerifyTries} for {retrySquad.Troop.Name}");
+                }
+                else
+                {
+                    Fail($"autoplace: placement did not register for {retrySquad?.Troop.Name ?? "?"}");
+                    CancelAutoplace();
+                    return;
+                }
             }
-        });
-    }
+            else
+                return;
+        }
 
-    private void TickAltheaTracker()
-    {
-        if (!_altheaLoaded || !_reader.ArmyWindowVisible)
+        if (now < _autoNextAt)
             return;
-        var now = Environment.TickCount64;
-        if (now < _altheaNextCheckAt)
-            return;
-        _altheaNextCheckAt = now + 500;
-        var slots = _reader.ReadAltheaSlots();
-        if (slots.Length == 0)
-            return;
-        var current = new Dictionary<int, int>();
-        var totalNow = 0;
-        foreach (var slot in slots)
-            if (slot.Troop is { } troop)
+        if (_autoQueue.Count == 0)
+        {
+            if (!BuildAutoQueue())
             {
-                current[troop.Key] = current.GetValueOrDefault(troop.Key) + slot.Count;
-                totalNow += slot.Count;
+                _ui.AutoplaceRunning = false;
+                _autoNextAt = now + 500;
+                return;
             }
 
-        if (totalNow == 0)
+            if (_autoQueue.Count == 0)
+            {
+                CancelAutoplace();
+                return;
+            }
+        }
+
+        _ui.AutoplaceRunning = true;
+        var step = _autoQueue[0];
+        _autoQueue.RemoveAt(0);
+        if (step.Phase == 0)
         {
-            _ui.AltheaLossText = null;
+            var topLeft = GameController.Window.GetWindowRectangleTimeCache.TopLeft;
+            Input.SetCursorPos(new Vector2(topLeft.X + step.Point.X, topLeft.Y + step.Point.Y));
+            _autoCmdPos = step.Point;
+            _autoHasCmd = true;
+            _autoSentAt = now;
+            _autoQueue.Insert(0, new AutoStep { Point = step.Point, Phase = 1, Squad = step.Squad, Zone = step.Zone });
+            _autoNextAt = now + 110;
             return;
         }
 
-        var baselineTotal = 0;
-        foreach (var kv in _altheaBaseline)
-            baselineTotal += kv.Value;
-        // First sight, or troops topped up beyond the baseline: take a fresh baseline.
-        if (_altheaBaseline.Count == 0 || totalNow > baselineTotal)
+        if (step.Phase == 1)
         {
-            CaptureAltheaBaseline(current);
-            _ui.AltheaLossText = null;
+            MouseOut.Down();
+            _autoButtonDown = true;
+            _autoQueue.Insert(0, new AutoStep { Point = step.Point, Phase = 2, Squad = step.Squad, Zone = step.Zone });
+            _autoNextAt = now + 110;
             return;
         }
 
-        var lost = 0;
-        foreach (var kv in _altheaBaseline)
-            lost += Math.Max(0, kv.Value - current.GetValueOrDefault(kv.Key));
-        _ui.AltheaLossText = lost > 0 ? $"-{lost} since {_altheaBaselineAt:HH:mm}" : null;
+        MouseOut.Up();
+        _autoButtonDown = false;
+        _autoSentAt = now;
+        if (step.Zone >= 0 && step.Squad != null)
+        {
+            _autoVerifying = true;
+            _autoVerifySquad = step.Squad;
+            _autoVerifyZone = step.Zone;
+            _autoVerifyUntil = now + 2500;
+        }
+
+        _autoNextAt = now + 180;
     }
 
     // Tracks the game's battle-power bar. While placing, the baseline follows the placed squads'
@@ -461,25 +682,6 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
         }
     }
 
-    private string ActiveObjective()
-    {
-        var fromSettings = Settings.Objective.Value;
-        // Old strategy names from saved settings map onto the new roster.
-        return fromSettings switch
-        {
-            "Steady" => Solver.Steady,
-            "Safeguard" => Solver.Safeguard,
-            "Overwhelm" => Solver.Overwhelm,
-            "Blitz" => Solver.Blitz,
-            "Bodyguard" => Solver.Bodyguard,
-            "Least losses" => Solver.Safeguard,
-            "Fewest losses" => Solver.Safeguard,
-            "Surest win" => Solver.Overwhelm,
-            _ when Solver.Objectives.Contains(fromSettings) => fromSettings,
-            _ => Solver.Steady,
-        };
-    }
-
     // Click-to-carry state. The game attaches the squad to the cursor on click (no hold-drag):
     // a click on a panel portrait picks it up, the next click anywhere places it. Falls back to
     // the held-element scan. The scan walks all UI children, so it runs at 10 Hz in Tick.
@@ -530,45 +732,24 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
             // (Header dropdowns were tried and removed: their menus dropped over the army
             // slots, where hovering raises the game tooltip and suppression hid the menu
             // before it could be clicked. Always-visible header chips cannot hit that.)
-            // Althea strength text toggles her loadout advisor ON/OFF.
-            if (!splitOpenNow && _reader.ArmyWindowVisible && _ui.LastAltheaChip is { } altheaRect
-                && click.X >= altheaRect.Left && click.X <= altheaRect.Right && click.Y >= altheaRect.Top && click.Y <= altheaRect.Bottom)
-            {
-                _ui.ToggleAltheaAdvisor();
-                chipHit = true;
-            }
-
-            if (!chipHit && !splitOpenNow && _reader.ArmyWindowVisible && _ui.LastFilterChip is { } filterRect
+            if (!splitOpenNow && _reader.ArmyWindowVisible && _ui.LastFilterChip is { } filterRect
                 && click.X >= filterRect.Left && click.X <= filterRect.Right && click.Y >= filterRect.Top && click.Y <= filterRect.Bottom)
             {
                 _ui.CycleTroopFilter();
                 chipHit = true;
             }
 
-            foreach (var (chipName, chipRect) in !splitOpenNow && (_battle != null || _reader.ArmyWindowVisible) ? _ui.LastChips : [])
+            // Autoplace chip (battle view): arms/disarms the placement sequencer.
+            // Hit area padded 6px: chip clicks occasionally fell between Tick samples.
+            if (!chipHit && !splitOpenNow && _battle != null && _ui.LastAutoplaceChip is { } apRect
+                && click.X >= apRect.Left - 6f && click.X <= apRect.Right + 6f && click.Y >= apRect.Top - 6f && click.Y <= apRect.Bottom + 6f)
             {
-                if (chipHit)
-                    break;
-                if (click.X >= chipRect.Left && click.X <= chipRect.Right && click.Y >= chipRect.Top && click.Y <= chipRect.Bottom)
-                {
-                    Settings.Objective.Value = chipName;
-                    chipHit = true;
-                    // The game still receives this click; resync carry state to it.
-                    if (_dragSlot >= 0 || _carryKey >= 0)
-                    {
-                        _heldSuppressUntil = Environment.TickCount64 + 900;
-                        // Same lingering-frame guard as every other carry-ending click.
-                        _heldIgnored = _carryKey >= 0 ? (_carryKey, _carryCount) : _dragKey >= 0 ? (_dragKey, _dragCount) : null;
-                        _heldCache = null;
-                    }
-
-                    _dragSlot = -1;
-                    _dragKey = -1;
-                    _dragCount = 0;
-                    _carryKey = -1;
-                    _carryCount = 0;
-                    break;
-                }
+                _ui.ToggleAutoplace();
+                if (!_ui.AutoplaceArmed)
+                    CancelAutoplace();
+                else
+                    _autoNextAt = Environment.TickCount64 + 300; // let the panel settle first
+                chipHit = true;
             }
 
             if (!chipHit)
@@ -738,8 +919,9 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
     {
         // Recaptured on every completed solve before the battle starts, so the prediction
         // always matches the latest plan. Stock totals (army+reserves) are transfer-invariant.
-        if (_battle == null || _plans == null || !_plans.TryGetValue(ActiveObjective(), out var plan))
+        if (_battle == null || _plans == null)
             return;
+        var plan = _plans;
         _auditBefore = new Dictionary<int, int>();
         foreach (var s in _battle.Management.Stock)
             _auditBefore[s.Troop.Key] = _auditBefore.GetValueOrDefault(s.Troop.Key) + s.Count;
@@ -759,12 +941,12 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
             && GameController.IngameState.IngameUi.ConquerorsBattleWindow?.StartBattleButton is not { IsVisible: true })
         {
             _auditStarted = true;
-            // Recapture for the objective actually in use when the battle starts:
-            // switching strategy is a dictionary lookup, so no solve completion fires.
-            if (_plans != null && _plans.TryGetValue(ActiveObjective(), out var plan))
+            // Recapture for the plan in use when the battle starts (re-solves fire on
+            // placement changes, so recapture keeps the prediction matched to the fight).
+            if (_plans != null)
             {
-                _auditPredictedLost = PredictedLost(plan);
-                _auditPredictedDealt = plan.Metrics.CappedDealt;
+                _auditPredictedLost = PredictedLost(_plans);
+                _auditPredictedDealt = _plans.Metrics.CappedDealt;
             }
         }
 
@@ -827,7 +1009,6 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
 
             _plans = null;
             _plansKey = null;
-            _planObjective = null;
             _battleKey = null;
             return;
         }
@@ -841,7 +1022,6 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
         {
             _battleKey = key;
             // Keep the previous plan on screen while the new one solves (no empty flash).
-            _planObjective = null;
             _solveFaultKey = null;
             if (_solving != null)
             {
@@ -862,7 +1042,7 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
                 _plansArmy = _solveArmy;
                 _plansStock = _solveStock;
                 _solvedAtTick = Environment.TickCount64;
-                LogMessage($"{Name}: placement solve {Environment.TickCount64 - _solvingStartedTick}ms ({ActiveObjective()})", 10);
+                LogMessage($"{Name}: placement solve {Environment.TickCount64 - _solvingStartedTick}ms", 10);
                 CaptureAudit();
                 if (_battle != null)
                     LogUnknownProps(_battle.Management.Army.Concat(_battle.Enemy));
@@ -908,7 +1088,8 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
             Settings.LossWeight.Value,
             PlacedZones(snapshot),
             LossWeights: Solver.ComputeLossWeights(snapshot.Management.Army, stockTotals),
-            Token: _cancelSolving.Token);
+            Token: _cancelSolving.Token,
+            RecordHistory: true);
         _solvingStartedTick = Environment.TickCount64;
         _solving = Task.Run(() => Solver.SolvePlacement(request));
 
@@ -949,7 +1130,7 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
 
         var key = string.Join(";", _preplan.Management.Stock.Select(s => $"{s.Troop.Key},{s.Count}"))
             + "|" + string.Join(";", _preplan.Enemy.Select(s => $"{s.Row},{s.Col},{s.Troop.Key},{s.Count}"))
-            + $"|{_preplan.Siege}|req{_preplan.RequiredPower}|{Settings.LossWeight.Value}|{Settings.CapDealt.Value}|{Settings.CombatRounds.Value}|{ActiveObjective()}|soft{Settings.SoftLinePenalty.Value}";
+            + $"|{_preplan.Siege}|req{_preplan.RequiredPower}|{Settings.LossWeight.Value}|{Settings.CapDealt.Value}|{Settings.CombatRounds.Value}|soft{Settings.SoftLinePenalty.Value}|deep{Settings.DeepSearchSeconds.Value}";
         if (key != _preplanKey)
         {
             _preplanKey = key;
@@ -964,6 +1145,8 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
             _cancelChoosing = null;
             if (_choosingKey == _preplanKey && chosenTask.IsCompletedSuccessfully)
             {
+                _live = null;
+                _liveShownFor = null;
                 _prevChosen = _chosen;
                 _prevChosenSlots = _chosenSlots;
                 // Null the slot array before publishing the new squad array: Render pairs the two,
@@ -971,7 +1154,7 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
                 _chosenSlots = null;
                 _chosen = chosenTask.Result;
                 _chosenKey = _preplanKey;
-                LogMessage($"{Name}: planner solve {Environment.TickCount64 - _choosingStartedTick}ms ({ActiveObjective()})", 10);
+                LogMessage($"{Name}: planner solve {Environment.TickCount64 - _choosingStartedTick}ms", 10);
                 LogUnknownProps(_chosen.Concat(_preplan.Enemy));
             }
             else if (_choosingKey == _preplanKey && chosenTask.IsCanceled)
@@ -1008,11 +1191,32 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
             var lossWeight = Settings.LossWeight.Value;
             var softPenalty = Settings.SoftLinePenalty.Value;
             var requiredPower = snapshot.RequiredPower;
-            var objective = ActiveObjective();
+            var deepMs = Math.Clamp(Settings.DeepSearchSeconds.Value, 0, 15) * 1000;
+            var searchKey = _preplanKey!;
+            // Worker-side only: one atomic reference swap per publish, dropped if this search
+            // has been superseded. Slot assignment from a snapshot happens on the main thread.
+            Action<PlannerProgress> onProgress = p =>
+            {
+                if (searchKey == _preplanKey)
+                    _live = p;
+            };
             _choosingStartedTick = Environment.TickCount64;
             _choosing = Task.Run(() => Solver.ChooseStock(
                 snapshot.Management.Stock, snapshot.Enemy, snapshot.Siege, rows, cols, blocked,
-                CombatConstants.Default, searchRounds, capDealt, lossWeight, token, objective, softPenalty, requiredPower), token);
+                CombatConstants.Default, searchRounds, capDealt, lossWeight, token, softPenalty, requiredPower,
+                deepBudgetMs: deepMs, progress: onProgress), token);
+        }
+
+        // Deep search still running: show its best-so-far squads instead of holding the stale
+        // plan for the whole budget. Only the reference changes here; AssignSlots (pure) runs
+        // on this thread, once per published snapshot.
+        if (_choosing != null && _live is { } liveNow && !ReferenceEquals(liveNow, _liveShownFor))
+        {
+            _liveShownFor = liveNow;
+            _chosen = liveNow.BestSquads;
+            _reader.ArmySlots(out var liveSlots);
+            _chosenSlots = Solver.AssignSlots(liveNow.BestSquads, _preplan.Management.Army, liveSlots, 4, _lastSlots);
+            _lastSlots = _chosenSlots;
         }
 
         // Manual army<->reserve transfers don't change stock totals (or the key), but they do
@@ -1057,6 +1261,8 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
 
     private void CancelChoosing()
     {
+        _live = null;
+        _liveShownFor = null;
         try
         {
             _cancelChoosing?.Cancel();
@@ -1074,9 +1280,11 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
 
     public override void OnUnload()
     {
+        // Never leave the synthetic mouse button held across an unload: a reload between the
+        // autoplace Down and Up steps would otherwise stick the left button down.
         try
         {
-            _altheaWriteChain.Wait(1000);
+            CancelAutoplace();
         }
         catch
         {
@@ -1136,19 +1344,17 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
             var chipsDrawn = false;
             if (_battle is { } battle && _battleKey is { } key)
             {
-                var objective = ActiveObjective();
-                if (_plans != null && _plans.TryGetValue(objective, out var plan)
-                    && (_plansKey == key || PlansMatchArmy(battle)))
+                if (_plans != null && (_plansKey == key || PlansMatchArmy(battle)))
                 {
-                    _ui.DrawBattle(Graphics, Settings, battle, plan, objective, _solvedAtTick, battle.Placed, _heldCache,
+                    _ui.DrawBattle(Graphics, Settings, battle, _plans, _solvedAtTick, battle.Placed, _heldCache,
                         _reader.ReadBattlePanelRects());
                     chipsDrawn = true;
                 }
                 else
                 {
                     // Still solving (or the army changed underneath the old plan): keep the
-                    // strategy selector available instead of going dark for the whole solve.
-                    _ui.DrawBattleChips(Graphics, Settings, objective, _reader.ReadBattlePanelRects());
+                    // autoplace chip available instead of going dark for the whole solve.
+                    _ui.DrawBattleChips(Graphics, Settings, _reader.ReadBattlePanelRects());
                     chipsDrawn = true;
                 }
             }
@@ -1161,13 +1367,8 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
                 var button = slotRects == null
                     ? GameController.IngameState.IngameUi.WorldMap?.Conquerors?.AttackMissionWindow?.AttackButton?.GetClientRectCache
                     : null;
-                _ui.DrawPreplan(Graphics, Settings, preplan, chosen, slots, slotRects, reserves, button, split, _heldCache, ActiveObjective(), _choosing != null, _changedSlots, _changedAtTick, _reader.ReadSplitRect());
-                chipsDrawn = true;
-            }
-            else if (_reader.ArmyWindowVisible)
-            {
-                _ui.DrawPlannerChips(Graphics, Settings, ActiveObjective(), _choosing != null, _heldCache != null,
-                    _reader.ReadReservePortraits());
+                _ui.DrawPreplan(Graphics, Settings, preplan, chosen, slots, slotRects, reserves, button, split, _heldCache, _choosing != null, _changedSlots, _changedAtTick, _reader.ReadSplitRect(),
+                    _choosing != null ? (_live?.Candidates ?? 0) : 0, _choosing != null ? (_live?.ElapsedMs ?? 0) : 0);
                 chipsDrawn = true;
             }
 

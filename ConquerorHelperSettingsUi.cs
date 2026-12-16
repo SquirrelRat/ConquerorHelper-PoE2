@@ -16,8 +16,7 @@ public partial class ConquerorHelper
 {
     private int _settingsTab;
 
-    private static readonly string[] ObjectiveSubs =
-        ["Fair trade", "Cheapest wipe", "Max damage", "Fastest wipe", "No squad lost"];
+
 
     private string PluginVersion() =>
         typeof(ConquerorHelper).Assembly
@@ -64,21 +63,15 @@ public partial class ConquerorHelper
             "Turns the plugin on or off.");
         if (enabled != Settings.Enable.Value) Settings.Enable.Value = enabled;
 
-        UiHelpers.SectionHeader("Strategy");
-        for (var i = 0; i < Solver.Objectives.Length; i++)
-        {
-            if (UiHelpers.SidebarRow(Solver.Objectives[i], ObjectiveSubs[Math.Min(i, ObjectiveSubs.Length - 1)],
-                    ActiveObjective() == Solver.Objectives[i], "obj" + i, 0))
-                Settings.Objective.Value = Solver.Objectives[i];
-        }
-
         UiHelpers.SectionHeader("Solver");
         HouseRows.NodeSlider(Settings.SoftLinePenalty, "Line-break penalty %", "softLine",
             "Virtual losses when a melee squad sits in the back row or a ranged squad in front.");
         HouseRows.NodeSlider(Settings.LossWeight, "Loss weight per troop", "lossWeight",
-            "Balanced strategy only: HP charged per expected troop lost.");
+            "HP charged per expected troop lost, on top of HP lost. Higher preserves troops.");
         HouseRows.NodeSlider(Settings.CombatRounds, "Combat rounds simulated", "rounds",
             "Planner search is capped at 2 rounds for speed.");
+        HouseRows.NodeSlider(Settings.DeepSearchSeconds, "Deep planner search (seconds)", "deepSearch",
+            "How long the army planner keeps trying setups for. Best-so-far shows live. 0 = quick search.");
         var cap = HouseRows.Toggle("Cap dealt at enemy strength", Settings.CapDealt.Value, "capDealt",
             "Counts damage dealt no higher than the enemy's total strength.");
         if (cap != Settings.CapDealt.Value) Settings.CapDealt.Value = cap;
@@ -97,6 +90,8 @@ public partial class ConquerorHelper
         if (pl != Settings.ShowPowerLoss.Value) Settings.ShowPowerLoss.Value = pl;
         var bd = HouseRows.Toggle("Show breakdown panel", Settings.ShowBreakdown.Value, "breakdown");
         if (bd != Settings.ShowBreakdown.Value) Settings.ShowBreakdown.Value = bd;
+        HouseRows.Hotkey(Settings.AutoplaceKey, "Autoplace hotkey", "autoplaceKey",
+            "Toggles autoplace during battle placement. Default F3.");
         HouseRows.NodeSlider(Settings.LineThickness, "Line thickness", "thickness");
     }
 
