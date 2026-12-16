@@ -67,12 +67,18 @@ public static class Solver
 
     public static bool IsSupport(TroopDef troop) => (troop.Traits & SupportTraits) != 0;
 
+    // Ranged-like for row discipline: the Ranged tag, a back-line targeting trait, or a
+    // 255-range unit type (the Ezomyte Longbowman is Melee-tagged with Range 255 in the files
+    // but fights from the back like every other 255-range troop).
+    public static bool IsRangedLike(TroopDef troop) =>
+        troop.Ranged || troop.Has(Trait.TargetsBackLine) || troop.Range >= 255;
+
     // Supports prefer the back row even when melee-tagged: standing in front without cover got
     // the Hornbearer mauled (30% lost vs ~2% predicted) while the lanes behind stayed safe.
     // Preference only, not a hard rule: the exhaustive search may still spill a support into
     // the front row when the back is full, at the usual line-break penalty.
     public static int PreferredRow(SquadState unit) =>
-        unit.Troop.Ranged || IsSupport(unit.Troop) ? Combat.BackRow : Combat.FrontRow;
+        IsSupport(unit.Troop) || IsRangedLike(unit.Troop) ? Combat.BackRow : Combat.FrontRow;
 
     private sealed class Best
     {
@@ -196,6 +202,7 @@ public static class Solver
             order[j + 1] = key;
         }
 
+        var frontSpills = 0;
         foreach (var i in order)
         {
             var pref = PreferredRow(squads[i]);
@@ -203,6 +210,17 @@ public static class Solver
             {
                 var row = pass == 0 ? pref : rows - 1 - pref;
                 if (row < 0 || row >= rows)
+                    continue;
+                // Mirror the exact solver: at most two supports spill into the front.
+                if (pass == 1 && rows == 2 && row == Combat.FrontRow && IsSupport(squads[i].Troop) && frontSpills >= 2)
+                    break;
+                // Hard row discipline on the spill pass too: ranged-like troops never take a
+                // front zone, plain melee never takes a back zone — they bench instead.
+                if (pass == 1 && rows == 2 && IsRangedLike(squads[i].Troop) && !IsSupport(squads[i].Troop)
+                    && row == Combat.FrontRow)
+                    continue;
+                if (pass == 1 && rows == 2 && !IsRangedLike(squads[i].Troop) && !IsSupport(squads[i].Troop)
+                    && row == Combat.BackRow)
                     continue;
                 var placed = false;
                 for (var col = 0; col < cols; col++)
@@ -217,7 +235,11 @@ public static class Solver
                 }
 
                 if (placed)
+                {
+                    if (pass == 1 && rows == 2 && row == Combat.FrontRow && IsSupport(squads[i].Troop))
+                        frontSpills++;
                     break;
+                }
             }
         }
 
@@ -229,6 +251,17 @@ public static class Solver
         long power = 0;
         foreach (var s in squads)
             power += (long)s.Troop.Power * s.Count;
+        return power;
+    }
+
+    // Gate power counts only squads that actually place (zone >= 0): benched bodies do
+    // not help meet the required-power gate or the enemy margin.
+    private static long FieldedPowerPlaced(SquadState[] squads, int[] zones)
+    {
+        long power = 0;
+        for (var i = 0; i < squads.Length && i < zones.Length; i++)
+            if (zones[i] >= 0)
+                power += (long)squads[i].Troop.Power * squads[i].Count;
         return power;
     }
 
@@ -247,24 +280,29 @@ public static class Solver
         return [.. score, -(double)troops];
     }
 
-    // The mission's minimum army-power gate, prepended to every planner score: candidates that
-    // reach the required power always outrank those that do not, and below the gate more power
-    // is always better (capped at the requirement, so above it the strategy alone decides).
-    // With no known requirement the objective score passes through unchanged.
-    private static double[] WithPowerGate(double[] objectiveScore, long fieldedPower, int requiredPower)
+    // Power gates, prepended to every planner score, in order: meet the mission's required
+    // power (the hard attack gate), climb toward it, then reach a winning margin over the
+    // enemy (125% of enemy power — merely matching it was annihilated in the simplified
+    // away-from-camera sim even at 92%), then climb toward that. Both capped components go
+    // flat once their tier is met, so above the margin the strategy alone decides. With
+    // neither requirement nor enemy power known the objective score passes through unchanged.
+    private static double[] WithPowerGate(double[] objectiveScore, long fieldedPower, int requiredPower, long enemyPower)
     {
-        if (requiredPower <= 0)
+        if (requiredPower <= 0 && enemyPower <= 0)
             return objectiveScore;
-        var gated = new double[objectiveScore.Length + 2];
-        gated[0] = fieldedPower >= requiredPower ? 1 : 0;
-        gated[1] = Math.Min(fieldedPower, requiredPower);
-        Array.Copy(objectiveScore, 0, gated, 2, objectiveScore.Length);
+        var margin = enemyPower * 5 / 4;
+        var gated = new double[objectiveScore.Length + 4];
+        gated[0] = requiredPower > 0 && fieldedPower >= requiredPower ? 1 : 0;
+        gated[1] = requiredPower > 0 ? Math.Min(fieldedPower, requiredPower) : 0;
+        gated[2] = margin > 0 && fieldedPower >= margin ? 1 : 0;
+        gated[3] = margin > 0 ? Math.Min(fieldedPower, margin) : 0;
+        Array.Copy(objectiveScore, 0, gated, 4, objectiveScore.Length);
         return gated;
     }
 
     private static double[] ProxyScore(string objective, SquadState[] squads, SquadState[] enemy, int rows, int cols,
         int blockedZone, CombatConstants constants, int rounds, bool capDealt, float lossWeight, float enemyTotalStrength,
-        float softLinePenaltyPct, int requiredPower)
+        float softLinePenaltyPct, int requiredPower, long enemyPower)
     {
         var zones = GreedyZones(squads, rows, cols, blockedZone);
         var metrics = Combat.Evaluate(squads, enemy, zones, cols, constants, Math.Min(rounds, 2), capDealt);
@@ -275,16 +313,20 @@ public static class Solver
                     penalty += softLinePenaltyPct / 100f * Combat.StrengthOf(squads[i]);
         var objectiveScore = AppendTieBreak(objective,
             ScoreTuple(objective, metrics, penalty, lossWeight, enemyTotalStrength), metrics, squads);
-        return WithPowerGate(objectiveScore, FieldedPower(squads), requiredPower);
+        return WithPowerGate(objectiveScore, FieldedPowerPlaced(squads, zones), requiredPower, enemyPower);
     }
 
-    // Same ordering as Beats, without building a Best object per comparison.
-    private static int CompareScore(double[] a, double[] b)
+    // Same ordering as Beats, without building a Best object per comparison. When the
+    // scores carry power gates (planner path), the first four components are integers/
+    // booleans and MUST compare exactly: with eps >= 1 the 0/1 gate flags near the
+    // crossing compared as ties, and the hill-climb could stop 1 power short of the
+    // hard required-power gate.
+    private static int CompareScore(double[] a, double[] b, bool gates = false)
     {
         var len = Math.Min(a.Length, b.Length);
         for (var i = 0; i < len; i++)
         {
-            var eps = Math.Max(1.0, Math.Abs(b[i]) * 0.001);
+            var eps = gates && i < 4 ? 0.0 : Math.Max(1.0, Math.Abs(b[i]) * 0.001);
             if (a[i] > b[i] + eps)
                 return 1;
             if (a[i] < b[i] - eps)
@@ -433,6 +475,30 @@ public static class Solver
 
     private static void LocalImprove(PlacementRequest req, Best best, string objective, float enemyTotalStrength)
     {
+        // Hard row discipline, matching Arrange: ranged-like troops never stand in the front
+        // row (the Minimise Losses search was sacrificing cheap Sharpshooters as blockers for
+        // a weighted-loss gain the real battle punishes), plain melee never hides in back.
+        // Supports may spill front only among the two strongest, as in Arrange.
+        var spillOkLocal = new bool[req.Own.Length];
+        var spillLeft = 2;
+        foreach (var i in req.Own.Select((u, idx) => idx).Where(i => IsSupport(req.Own[i].Troop))
+                     .OrderByDescending(i => Combat.StrengthOf(req.Own[i])))
+        {
+            if (spillLeft-- <= 0)
+                break;
+            spillOkLocal[i] = true;
+        }
+
+        bool RowOk(int idx, int zone)
+        {
+            if (req.Rows != 2 || zone < 0)
+                return true;
+            var front = zone / req.Cols == Combat.FrontRow;
+            var supp = IsSupport(req.Own[idx].Troop);
+            var rangedLike = IsRangedLike(req.Own[idx].Troop);
+            return front ? (supp ? spillOkLocal[idx] : !rangedLike) : (rangedLike || supp);
+        }
+
         var allZones = Enumerable.Range(0, req.Rows * req.Cols).Where(z => z != req.BlockedZone).ToArray();
         var current = (int[])best.ZoneByUnit.Clone();
         for (var iter = 0; iter < 25; iter++)
@@ -446,6 +512,9 @@ public static class Solver
 
             void Try(int[] candidate)
             {
+                for (var i = 0; i < candidate.Length; i++)
+                    if (!RowOk(i, candidate[i]))
+                        return;
                 var metrics = EvaluateBoard(req, candidate);
                 var penalty = SoftPenalty(req, candidate);
                 var kept = KeptCount(req, candidate);
@@ -514,6 +583,66 @@ public static class Solver
     }
 
     /// <summary>
+    /// Commander loadout advisor (v1 heuristic - no published loss formula exists yet):
+    /// cheapest additional assignment from reserve stock to reach a target power for a
+    /// commander's own slots. Prefers surplus types the player has NOT fielded in their own
+    /// army, then highest Power per unit (fewest bodies at risk when the commander takes
+    /// losses). Adding to a type already in the commander's slots costs no extra slot.
+    /// Returns (troop key, count) suggestions in fill order; empty when the target is met.
+    /// </summary>
+    public static List<(int TroopKey, int Count)> SuggestCommanderLoadout(
+        IReadOnlyList<SquadState> reserveStock,
+        IReadOnlyCollection<int> fieldedTroopKeys,
+        IReadOnlyCollection<int> commanderTroopKeys,
+        long currentPower,
+        long targetPower,
+        int freeSlots)
+    {
+        var result = new List<(int TroopKey, int Count)>();
+        if (targetPower <= currentPower)
+            return result;
+        var need = targetPower - currentPower;
+        var need0 = need;
+        var slotsLeft = Math.Max(0, freeSlots);
+        var inCommander = new HashSet<int>(commanderTroopKeys);
+        // Aggregate by troop first (duplicate reserve stacks of one type are one source).
+        var byKey = new Dictionary<int, SquadState>();
+        foreach (var s in reserveStock)
+        {
+            if (s.Count <= 0 || s.Troop.Power <= 0)
+                continue;
+            byKey[s.Troop.Key] = byKey.TryGetValue(s.Troop.Key, out var existing)
+                ? existing with { Count = existing.Count + s.Count }
+                : s;
+        }
+
+        // Tiers: types already in the commander's slots first (they cost no slot), then
+        // surplus types, then fielded types. Within a tier, rank slot-consuming stacks by
+        // DELIVERABLE power (capped at the need) so a scarce slot is never burned on a
+        // tiny stack while a stack that could meet the need sits later in the list;
+        // Power/unit breaks ties (fewest bodies at risk).
+        foreach (var s in byKey.Values
+            .OrderBy(s => inCommander.Contains(s.Troop.Key) ? 0 : fieldedTroopKeys.Contains(s.Troop.Key) ? 2 : 1)
+            .ThenByDescending(s => Math.Min((long)s.Count * s.Troop.Power, need0))
+            .ThenByDescending(s => s.Troop.Power))
+        {
+            if (need <= 0)
+                break;
+            var usesSlot = !inCommander.Contains(s.Troop.Key);
+            if (usesSlot && slotsLeft <= 0)
+                continue;
+            var take = (int)Math.Min(s.Count, (need + s.Troop.Power - 1) / s.Troop.Power);
+            if (usesSlot)
+                slotsLeft--;
+            inCommander.Add(s.Troop.Key);
+            result.Add((s.Troop.Key, take));
+            need -= (long)take * s.Troop.Power;
+        }
+
+        return result;
+    }
+
+    /// <summary>
     /// Chooses which squads to field from total stock (army + reserves) against an enemy.
     /// Hill-climb over per-type squad counts, scored by hard-line placement in the given objective.
     /// </summary>
@@ -561,6 +690,7 @@ public static class Solver
         foreach (var s in stock)
             stockTotals[s.Troop.Key] = stockTotals.GetValueOrDefault(s.Troop.Key) + s.Count;
         var enemyTotalStrength = enemy.Sum(Combat.StrengthOf);
+        var enemyPower = FieldedPower(enemy);
         var enemySig = string.Join(";", enemy.Select(e => $"{e.Troop.Key},{e.Count},{e.Row},{e.Col}"));
         var stockSig = string.Join(",", stockTotals.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}:{kv.Value}"))
             + $"|k{constants.Effective}/{constants.Sturdy}/{constants.Intangible}/{constants.BlocksRanged}";
@@ -584,7 +714,7 @@ public static class Solver
             var penalty = SoftPenalty(new PlacementRequest(squads, enemy, blockedZone, rows, cols, constants, rounds, capDealt, softLinePenaltyPct, lossWeight, null), plan.ZoneByUnit);
             var objectiveScore = AppendTieBreak(objective,
                 ScoreTuple(objective, plan.Metrics, penalty, lossWeight, enemyTotalStrength), plan.Metrics, squads);
-            return (WithPowerGate(objectiveScore, FieldedPower(squads), requiredPower), squads);
+            return (WithPowerGate(objectiveScore, FieldedPowerPlaced(squads, plan.ZoneByUnit), requiredPower, enemyPower), squads);
         }
 
         bool Fits(int[] parts)
@@ -609,9 +739,10 @@ public static class Solver
             if (total > capacityTotal)
                 return false;
             // Back-row overflow may spill into the front only up to the number of back-row
-            // support parts — those are the only squads Arrange can place in front. Ranged
-            // overflow would just be benched, so it does not fit.
-            if (used[Combat.BackRow] - capacity[Combat.BackRow] > supportBack)
+            // support parts, capped at 2 — Arrange only ever spills the two strongest
+            // supports, so crediting more here let the gates pass with bodies that would
+            // actually bench. Ranged overflow would just be benched, so it does not fit.
+            if (used[Combat.BackRow] - capacity[Combat.BackRow] > Math.Min(2, supportBack))
                 return false;
             for (var r = 0; r < rows; r++)
             {
@@ -675,10 +806,11 @@ public static class Solver
                 var squads = Split(neighbours[i]);
                 proxy[i] = (squads.Length == 0
                     ? new[] { -1e18, 0.0 }
-                    : ProxyScore(objective, squads, enemy, rows, cols, blockedZone, constants, rounds, capDealt, lossWeight, enemyTotalStrength, softLinePenaltyPct, requiredPower),
+                    : ProxyScore(objective, squads, enemy, rows, cols, blockedZone, constants, rounds, capDealt, lossWeight, enemyTotalStrength, softLinePenaltyPct, requiredPower, enemyPower),
                     i);
             });
-            Array.Sort(proxy, (a, b) => CompareScore(b.Score, a.Score));
+            var gated = requiredPower > 0 || enemyPower > 0;
+            Array.Sort(proxy, (a, b) => CompareScore(b.Score, a.Score, gated));
 
             (double[] Score, SquadState[] Squads)? bestNeighbour = null;
             int[]? bestParts = null;
@@ -689,14 +821,14 @@ public static class Solver
                     break;
                 confirmed++;
                 var exact = ScoreParts(neighbours[index]);
-                if (bestNeighbour == null || CompareScore(exact.Score, bestNeighbour.Value.Score) > 0)
+                if (bestNeighbour == null || CompareScore(exact.Score, bestNeighbour.Value.Score, gated) > 0)
                 {
                     bestNeighbour = exact;
                     bestParts = neighbours[index];
                 }
             }
 
-            if (bestNeighbour == null || CompareScore(bestNeighbour.Value.Score, current.Score) <= 0)
+            if (bestNeighbour == null || CompareScore(bestNeighbour.Value.Score, current.Score, gated) <= 0)
                 break;
             current = bestNeighbour.Value;
             currentParts = bestParts!;
@@ -723,6 +855,15 @@ public static class Solver
 
         bool Free(int slot) => slot >= 0 && slot < armySlots && !taken[slot];
 
+        // Only the two strongest supports may ever spill into front slots (mirrors the
+        // placement solver's cap) - gated by identity, not by arrival order.
+        var topSupports = new HashSet<int>(chosen
+            .Select((s, i) => (s, i))
+            .Where(x => IsSupport(x.s.Troop))
+            .OrderByDescending(x => Combat.StrengthOf(x.s))
+            .Take(2)
+            .Select(x => x.i));
+
         // Exact matches currently in the army, previous assignment first among equals.
         foreach (var squad in currentArmy)
         {
@@ -733,9 +874,14 @@ public static class Solver
             {
                 if (slots[i] >= 0 || chosen[i].Troop.Key != squad.Troop.Key || chosen[i].Count != squad.Count)
                     continue;
-                // A support already sitting in a front army slot keeps it only as a last resort:
-                // deferring here lets the preferred-row pass below move it to the back.
-                if (IsSupport(chosen[i].Troop) && squad.Slot < cols)
+                // A support or ranged-like troop already sitting in a front army slot keeps it
+                // only as a last resort: deferring here lets the preferred-row pass below
+                // move it to the back (or bench it, for ranged-like troops).
+                if ((IsSupport(chosen[i].Troop) || IsRangedLike(chosen[i].Troop)) && squad.Slot < cols)
+                    continue;
+                // Symmetric: a plain front-line troop sitting in a back slot also defers,
+                // so the preferred-row pass can move it forward (or bench it).
+                if (PreferredRow(chosen[i]) == Combat.FrontRow && !IsSupport(chosen[i].Troop) && squad.Slot >= cols)
                     continue;
                 if (previous != null && i < previous.Length && previous[i] == squad.Slot)
                 {
@@ -755,10 +901,12 @@ public static class Solver
         {
             if (slots[i] >= 0)
                 continue;
-            if (previous != null && i < previous.Length && Free(previous[i])
-                && !(IsSupport(chosen[i].Troop) && previous[i] >= 0 && previous[i] < cols))
+            var prevSlot = previous != null && i < previous.Length ? previous[i] : -1;
+            if (previous != null && i < previous.Length && Free(prevSlot)
+                && !((IsSupport(chosen[i].Troop) || IsRangedLike(chosen[i].Troop)) && prevSlot >= 0 && prevSlot < cols)
+                && !(PreferredRow(chosen[i]) == Combat.FrontRow && !IsSupport(chosen[i].Troop) && prevSlot >= cols))
             {
-                Take(i, previous[i]);
+                Take(i, prevSlot);
                 continue;
             }
 
@@ -766,8 +914,25 @@ public static class Solver
             var slot = -1;
             for (var s = preferredRow * cols; s < Math.Min(armySlots, (preferredRow + 1) * cols); s++)
                 if (Free(s)) { slot = s; break; }
-            if (slot < 0)
-                slot = Array.IndexOf(taken, false);
+            if (slot < 0 && IsSupport(chosen[i].Troop) && topSupports.Contains(i))
+            {
+                // Fallback mirrors the sim's row discipline: only the two strongest supports
+                // may spill into a front slot; ranged-like troops and plain melee bench
+                // rather than break the line (plain melee previously took any free slot,
+                // including back slots, in this branch).
+                var frontSupports = 0;
+                for (var j = 0; j < chosen.Length; j++)
+                    if (slots[j] >= 0 && slots[j] < cols && IsSupport(chosen[j].Troop))
+                        frontSupports++;
+                if (frontSupports < 2)
+                    for (var s = 0; s < Math.Min(armySlots, cols); s++)
+                        if (Free(s))
+                        {
+                            slot = s;
+                            break;
+                        }
+            }
+
             if (slot >= 0)
                 Take(i, slot);
         }

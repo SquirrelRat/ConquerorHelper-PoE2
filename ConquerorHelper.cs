@@ -104,10 +104,25 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
     private int _carryCount;
     private bool _mouseWasDown;
 
+    // Althea run tracker: baseline snapshot of her slot counts, diffed against later
+    // readings to report troops lost since baseline (no published loss formula exists -
+    // this learns rates from the player's own expeditions). Persisted to
+    // ConfigDirectory/althea_baseline.json; all file IO runs on workers.
+    private Dictionary<int, int> _altheaBaseline = new();
+    private DateTime _altheaBaselineAt = DateTime.MinValue;
+    private volatile bool _altheaLoaded;
+    private long _altheaNextCheckAt;
+    private Task _altheaWriteChain = Task.CompletedTask;
+
+    private string AltheaBaselinePath =>
+        System.IO.Path.Combine(ConfigDirectory, "althea_baseline.json");
+
     public override bool Initialise()
     {
         _reader = new GameReader(GameController, Fail);
         _ui = new DrawUi(GameController, _reader);
+        _altheaLoaded = false;
+        _ = Task.Run(LoadAltheaBaseline);
         return true;
     }
 
@@ -140,6 +155,7 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
         _lastSlots = null;
         _changedSlots.Clear();
         _changedAtTick = 0;
+        _altheaNextCheckAt = 0;
         _armyLayoutSig = null;
         _heldCache = null;
         _heldNextTick = 0;
@@ -200,6 +216,7 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
             UpdateBattlePower();
             UpdateDragAndHeld();
             UpdatePreplan();
+            TickAltheaTracker();
             UpdateAudit();
         }
         catch (Exception e)
@@ -208,6 +225,128 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
             _preplan = null;
             Fail($"{e.GetType().Name}: {e.Message}");
         }
+    }
+
+    private void LoadAltheaBaseline()
+    {
+        try
+        {
+            var path = AltheaBaselinePath;
+            if (System.IO.File.Exists(path))
+            {
+                var text = System.IO.File.ReadAllText(path);
+                var atIdx = text.IndexOf("\"at\":\"", StringComparison.Ordinal);
+                var countsIdx = text.IndexOf("\"counts\":{", StringComparison.Ordinal);
+                if (atIdx >= 0 && countsIdx > atIdx)
+                {
+                    var atStart = atIdx + 6;
+                    var atEnd = text.IndexOf('"', atStart);
+                    var atText = text[atStart..atEnd];
+                    var counts = new Dictionary<int, int>();
+                    var body = text[(countsIdx + 10)..];
+                    var close = body.IndexOf('}');
+                    if (close > 0)
+                        body = body[..close];
+                    foreach (var part in body.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        var kv = part.Split(':');
+                        if (kv.Length == 2
+                            && int.TryParse(kv[0].Trim('"', ' '), out var key)
+                            && int.TryParse(kv[1].Trim(), out var val))
+                            counts[key] = val;
+                    }
+
+                    if (counts.Count > 0 && DateTime.TryParse(atText, out var at))
+                    {
+                        _altheaBaseline = counts;
+                        _altheaBaselineAt = at;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Corrupt/missing baseline: the next tracker check recaptures one.
+        }
+
+        _altheaLoaded = true;
+    }
+
+    private void CaptureAltheaBaseline(Dictionary<int, int> current)
+    {
+        _altheaBaseline = new Dictionary<int, int>(current);
+        _altheaBaselineAt = DateTime.Now;
+        var sb = new System.Text.StringBuilder();
+        sb.Append("{\"at\":\"").Append(_altheaBaselineAt.ToString("yyyy-MM-ddTHH:mm:ss")).Append("\",\"counts\":{");
+        var first = true;
+        foreach (var kv in _altheaBaseline)
+        {
+            if (!first)
+                sb.Append(',');
+            first = false;
+            sb.Append('"').Append(kv.Key).Append("\":").Append(kv.Value);
+        }
+
+        sb.Append("}}");
+        var json = sb.ToString();
+        var path = AltheaBaselinePath;
+        var dir = ConfigDirectory;
+        // Serialised through a task chain: rapid recaptures can never land out of order.
+        _altheaWriteChain = _altheaWriteChain.ContinueWith(_ =>
+        {
+            try
+            {
+                System.IO.Directory.CreateDirectory(dir);
+                System.IO.File.WriteAllText(path, json);
+            }
+            catch
+            {
+                // Persistence is best-effort; the in-memory baseline still tracks this session.
+            }
+        });
+    }
+
+    private void TickAltheaTracker()
+    {
+        if (!_altheaLoaded || !_reader.ArmyWindowVisible)
+            return;
+        var now = Environment.TickCount64;
+        if (now < _altheaNextCheckAt)
+            return;
+        _altheaNextCheckAt = now + 500;
+        var slots = _reader.ReadAltheaSlots();
+        if (slots.Length == 0)
+            return;
+        var current = new Dictionary<int, int>();
+        var totalNow = 0;
+        foreach (var slot in slots)
+            if (slot.Troop is { } troop)
+            {
+                current[troop.Key] = current.GetValueOrDefault(troop.Key) + slot.Count;
+                totalNow += slot.Count;
+            }
+
+        if (totalNow == 0)
+        {
+            _ui.AltheaLossText = null;
+            return;
+        }
+
+        var baselineTotal = 0;
+        foreach (var kv in _altheaBaseline)
+            baselineTotal += kv.Value;
+        // First sight, or troops topped up beyond the baseline: take a fresh baseline.
+        if (_altheaBaseline.Count == 0 || totalNow > baselineTotal)
+        {
+            CaptureAltheaBaseline(current);
+            _ui.AltheaLossText = null;
+            return;
+        }
+
+        var lost = 0;
+        foreach (var kv in _altheaBaseline)
+            lost += Math.Max(0, kv.Value - current.GetValueOrDefault(kv.Key));
+        _ui.AltheaLossText = lost > 0 ? $"-{lost} since {_altheaBaselineAt:HH:mm}" : null;
     }
 
     // Tracks the game's battle-power bar. While placing, the baseline follows the placed squads'
@@ -365,6 +504,8 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
         {
             if (_carryKey >= 0)
                 _heldIgnored = (_carryKey, _carryCount);
+            else if (_dragKey >= 0)
+                _heldIgnored = (_dragKey, _dragCount);
             if (_dragSlot >= 0 || _carryKey >= 0)
                 _heldSuppressUntil = Environment.TickCount64 + 900;
             _dragSlot = -1;
@@ -379,16 +520,32 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
         {
             var click = _reader.MousePosition;
             var chipHit = false;
+            // Modal split dialog check at CLICK time (visibility-based, like the draw path):
+            // ReadSplit() also returns null while the window is visible but unresolved, which
+            // let dialog clicks leak into pickup logic. While a dialog is open, chips are
+            // inert too (their rects may be stale from before it opened).
+            var splitOpenNow = _reader.ReadSplitRect() != null || _reader.CurrencySplitRect() != null;
             // Filter chip first: cycling the troop filter must not touch carry state. Gated on
             // the army window actually being up, so a stale rect can never eat a battle click.
-            if (_reader.ArmyWindowVisible && _ui.LastFilterChip is { } filterRect
+            // (Header dropdowns were tried and removed: their menus dropped over the army
+            // slots, where hovering raises the game tooltip and suppression hid the menu
+            // before it could be clicked. Always-visible header chips cannot hit that.)
+            // Althea strength text toggles her loadout advisor ON/OFF.
+            if (!splitOpenNow && _reader.ArmyWindowVisible && _ui.LastAltheaChip is { } altheaRect
+                && click.X >= altheaRect.Left && click.X <= altheaRect.Right && click.Y >= altheaRect.Top && click.Y <= altheaRect.Bottom)
+            {
+                _ui.ToggleAltheaAdvisor();
+                chipHit = true;
+            }
+
+            if (!chipHit && !splitOpenNow && _reader.ArmyWindowVisible && _ui.LastFilterChip is { } filterRect
                 && click.X >= filterRect.Left && click.X <= filterRect.Right && click.Y >= filterRect.Top && click.Y <= filterRect.Bottom)
             {
                 _ui.CycleTroopFilter();
                 chipHit = true;
             }
 
-            foreach (var (chipName, chipRect) in _ui.LastChips)
+            foreach (var (chipName, chipRect) in !splitOpenNow && (_battle != null || _reader.ArmyWindowVisible) ? _ui.LastChips : [])
             {
                 if (chipHit)
                     break;
@@ -465,7 +622,7 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
                 {
                     var reservesNow = _reader.ReadReservePortraits();
                     // Modal split dialog open: clicks belong to it, not to carry pickup.
-                    if (_reader.ReadSplit(reservesNow) == null && !_reader.CurrencySplitVisible())
+                    if (!splitOpenNow)
                     {
                         var wasKey = _carryKey;
                         var wasCount = _carryCount;
@@ -792,7 +949,7 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
 
         var key = string.Join(";", _preplan.Management.Stock.Select(s => $"{s.Troop.Key},{s.Count}"))
             + "|" + string.Join(";", _preplan.Enemy.Select(s => $"{s.Row},{s.Col},{s.Troop.Key},{s.Count}"))
-            + $"|{_preplan.Siege}|req{_preplan.RequiredPower}|{Settings.LossWeight.Value}|{Settings.CapDealt.Value}|{Settings.CombatRounds.Value}|{ActiveObjective()}";
+            + $"|{_preplan.Siege}|req{_preplan.RequiredPower}|{Settings.LossWeight.Value}|{Settings.CapDealt.Value}|{Settings.CombatRounds.Value}|{ActiveObjective()}|soft{Settings.SoftLinePenalty.Value}";
         if (key != _preplanKey)
         {
             _preplanKey = key;
@@ -917,6 +1074,15 @@ public partial class ConquerorHelper : BaseSettingsPlugin<ConquerorHelperSetting
 
     public override void OnUnload()
     {
+        try
+        {
+            _altheaWriteChain.Wait(1000);
+        }
+        catch
+        {
+            // best effort only
+        }
+
         // Do not leave a worker solving for several seconds into a cache nobody will read. Every
         // call is guarded: a throw here would abort the HUD's reload.
         try

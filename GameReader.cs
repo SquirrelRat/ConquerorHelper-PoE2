@@ -40,6 +40,8 @@ public sealed record PreplanInfo(
 
 public sealed record ReservePortrait(int TroopKey, int Count, RectangleF Rect, long FrameAddress);
 
+public sealed record AltheaSlot(TroopDef? Troop, int Count, RectangleF Rect);
+
 public sealed record SplitInfo(int TroopKey, int Value, int Max, RectangleF Rect);
 
 public sealed class GameReader(GameController game, Func<string, bool> fail)
@@ -179,12 +181,18 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
         if (ReadManagement() is not { } mgmt)
             return false;
         if (game.IngameState.Camera.ConquerorsCamera == null)
-            return fail("battle camera not found");
+        {
+            fail("battle camera not found");
+            return false;
+        }
 
         var rows = battle.Columns;
         var cols = battle.Lanes;
         if (rows != 2 || cols is < 1 or > 4)
-            return fail($"battle grid is {rows}x{cols}, expected up to 2x4");
+        {
+            fail($"battle grid is {rows}x{cols}, expected up to 2x4");
+            return false;
+        }
 
         var enemy = ReadFormation(battle.EnemyPlacements, placed: false, cols);
         var placed = ReadFormation(battle.PlayerPlacements, placed: true, cols);
@@ -209,8 +217,11 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
         var list = new List<SquadState>();
         foreach (var p in placements)
         {
-            if (p.Type == null || p.Count is < 0 or > MaxCount)
-                return fail($"bad {(placed ? "player" : "enemy")} placement") ? null : null;
+            if (p == null || p.Type == null || p.Count is < 0 or > MaxCount)
+            {
+                fail($"bad {(placed ? "player" : "enemy")} placement");
+                return null;
+            }
             if (p.Count == 0)
                 continue;
             if (p.Column is < 0 or > 1 || p.Lane < 0 || p.Lane >= cols)
@@ -285,6 +296,13 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
                 continue;
             if (ToSquad(type, frame.Count, -1, i / 4, i % 4) is { } s)
                 enemy.Add(s);
+            else
+            {
+                // Fail closed: a visible enemy squad we cannot read must not silently
+                // shrink the enemy (ToSquad already logs unknown keys).
+                fail("enemy frame unreadable");
+                return null;
+            }
         }
 
         return enemy.Count > 0 ? enemy.ToArray() : null;
@@ -316,6 +334,9 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
                 _atlasPopup = FindSelectedPopup(worldMap);
                 if (_atlasPopup == null)
                     return false;
+                // New popup identity: never serve the previous mission's cached enemy.
+                _atlasEnemy = null;
+                _atlasRequired = 0;
             }
 
             var section = FindMissionSection(_atlasPopup);
@@ -333,8 +354,14 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
         }
         catch
         {
+            // Fail closed: report the failure, drop the stale enemy, throttle the retry,
+            // and claim a source exists so callers never fall back to the previous mission.
+            fail("atlas enemy read failed");
             _atlasPopup = null;
-            return false;
+            _atlasEnemy = null;
+            _atlasRequired = 0;
+            _nextPopupSearch = Environment.TickCount64 + 500;
+            return true;
         }
     }
 
@@ -348,6 +375,10 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
         _requiredSig = null;
         _requiredValue = 0;
         _nextPopupSearch = 0;
+        _reserveCache = null;
+        _reserveCacheAt = 0;
+        _altheaCache = null;
+        _altheaCacheAt = 0;
     }
 
     // The mission's minimum army power exists only as a text node ("Required:" label with the
@@ -588,6 +619,97 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
 
     public bool CurrencySplitVisible() => CurrencySplitRect() != null;
 
+    // Althea's Army strength: the Commander section of the army window (ArmySection child 1,
+    // eight troop slots under her portrait, present only after her quest unlocks). Her troops
+    // are moved out of ServerData Reserves into her slots, so the planner stock (Army +
+    // Reserves) already excludes them; this reads her assigned strength (sum Power*Count,
+    // matching the number the game shows) back from the slot frames for display. Path
+    // verified live: section[1][0][1][1][0..7] are ConquerorsTroopFrames.
+    private AltheaSlot[]? _altheaCache;
+    private long _altheaCacheAt;
+
+    public AltheaSlot[] ReadAltheaSlots()
+    {
+        var now = Environment.TickCount64;
+        if (_altheaCache is { } cached && now - _altheaCacheAt < 100)
+            return cached;
+        try
+        {
+            var section = game.IngameState.IngameUi.ConquerorsArmyWindow?.ArmySection;
+            if (section is not { IsVisibleLocal: true } || section.ChildCount <= 1)
+                return [];
+            var branch = section.GetChildAtIndex(1);
+            if (branch is not { IsVisibleLocal: true } || branch.ChildCount <= 0)
+                return [];
+            var mid = branch.GetChildAtIndex(0);
+            if (mid is not { IsVisibleLocal: true } || mid.ChildCount <= 1)
+                return [];
+            var inner = mid.GetChildAtIndex(1);
+            if (inner is not { IsVisibleLocal: true } || inner.ChildCount <= 1)
+                return [];
+            var slots = inner.GetChildAtIndex(1);
+            if (slots is not { IsVisibleLocal: true })
+                return [];
+            var result = new List<AltheaSlot>();
+            for (var i = 0; i < slots.ChildCount && i < 16; i++)
+            {
+                var el = slots.GetChildAtIndex(i);
+                if (el == null)
+                {
+                    result.Add(new AltheaSlot(null, 0, default));
+                    continue;
+                }
+
+                var rect = el.GetClientRectCache;
+                var frame = el.AsObject<ExileCore2.PoEMemory.Elements.Conquerors.ConquerorsTroopFrame>();
+                if (frame is { IsEmpty: false } && frame.TroopType is { } type && Def(type.Key) is { } def
+                    && frame.Count is > 0 and <= MaxCount)
+                    result.Add(new AltheaSlot(def, frame.Count, rect));
+                else
+                    result.Add(new AltheaSlot(null, 0, rect));
+            }
+
+            _altheaCache = result.ToArray();
+            _altheaCacheAt = now;
+            return _altheaCache;
+        }
+        catch
+        {
+            fail("Althea slots unreadable");
+            _altheaCache = [];
+            _altheaCacheAt = now;
+            return [];
+        }
+    }
+
+    public long ReadAltheaPower()
+    {
+        long power = 0;
+        foreach (var slot in ReadAltheaSlots())
+            if (slot.Troop is { } troop)
+                power += (long)troop.Power * slot.Count;
+        return power;
+    }
+
+    // The atlas army-summary panel at the bottom-centre of the world map (your fielded
+    // army under its commander's portrait): WorldMap child 16, child 3, verified live
+    // (rect 775,930 370x132 at 1728x1080, troop-count texts inside). Overlay chip stacks
+    // must not draw over it when it is open.
+    public RectangleF? AtlasArmyPanelRect()
+    {
+        var worldMap = game.IngameState.IngameUi.WorldMap;
+        if (worldMap is not { IsVisible: true } || worldMap.ChildCount <= 16)
+            return null;
+        var branch = worldMap.GetChildAtIndex(16);
+        if (branch is not { IsVisibleLocal: true } || branch.ChildCount <= 3)
+            return null;
+        var panel = branch.GetChildAtIndex(3);
+        if (panel is not { IsVisibleLocal: true })
+            return null;
+        var r = panel.GetClientRectCache;
+        return r.Width > 0 && r.Height > 0 ? r : null;
+    }
+
     private static RectangleF Expand(RectangleF r, float by) =>
         new(r.Left - by, r.Top - by, r.Width + by * 2f, r.Height + by * 2f);
 
@@ -605,9 +727,11 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
     public RectangleF[]? ReadArmySlotRects()
     {
         var window = game.IngameState.IngameUi.ConquerorsArmyWindow;
-        if (window is not { IsVisible: true } || window.ArmyTroops.Count < ArmySlotCount())
+        var troops = window?.ArmyTroops;
+        if (window is not { IsVisible: true } || troops == null
+            || troops.Count < ArmySlotCount() || troops.Any(x => x == null))
             return null;
-        return window.ArmyTroops.Take(ArmySlotCount()).Select(x => x.GetClientRectCache).ToArray();
+        return troops.Take(ArmySlotCount()).Select(x => x.GetClientRectCache).ToArray();
     }
 
     private int ArmySlotCount() => ConquerorsState.ArmySlotCount;
@@ -617,14 +741,28 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
     // frames. Nothing reads this off the main thread.
     private ReservePortrait[]? _reserveCache;
     private long _reserveCacheAt;
+    private long _reserveRetryAt;
 
     public ReservePortrait[] ReadReservePortraits()
     {
         var now = Environment.TickCount64;
+        if (now < _reserveRetryAt)
+            return _reserveCache ?? [];
         if (_reserveCache is { } cached && now - _reserveCacheAt < 33)
             return cached;
-        _reserveCache = ReadReservePortraitsUncached();
-        _reserveCacheAt = now;
+        try
+        {
+            _reserveCache = ReadReservePortraitsUncached();
+            _reserveCacheAt = now;
+        }
+        catch
+        {
+            // A throwing walk must not retry every frame: serve last-good and back off.
+            fail("reserve portraits unreadable");
+            _reserveRetryAt = now + 1000;
+            return _reserveCache ?? [];
+        }
+
         return _reserveCache;
     }
 
@@ -647,7 +785,8 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
                     && (rect.Center.X < clip.Left || rect.Center.X > clip.Right || rect.Center.Y < clip.Top || rect.Center.Y > clip.Bottom))
                     continue;
                 var troop = frame.AsObject<ConquerorsTroopFrame>();
-                if (troop is { IsEmpty: false } && troop.TroopType is { } type && Def(type.Key) != null)
+                if (troop is { IsEmpty: false } && troop.TroopType is { } type && Def(type.Key) != null
+                    && troop.Count is > 0 and <= MaxCount)
                     result.Add(new ReservePortrait(type.Key, troop.Count, rect, frame.Address));
             }
 
@@ -691,14 +830,22 @@ public sealed class GameReader(GameController game, Func<string, bool> fail)
     {
         foreach (var window in game.IngameState.IngameUi.Children)
         {
-            if (!window.IsVisible || window.ChildCount == 0)
+            try
+            {
+                if (window is not { IsVisible: true } || window.ChildCount <= 0)
+                    continue;
+                var child = window.GetChildAtIndex(0);
+                if (child is not { ChildCount: > 0, IsVisibleLocal: true })
+                    continue;
+                var frame = child.AsObject<ConquerorsTroopFrame>();
+                if (frame is { IsEmpty: false } && frame.TroopType is { } type && frame.Count is > 0 and <= MaxCount)
+                    return (type.Key, frame.Count);
+            }
+            catch
+            {
+                // One stale top-level window must not kill the whole scan.
                 continue;
-            var child = window.GetChildAtIndex(0);
-            if (child is not { ChildCount: > 0, IsVisibleLocal: true })
-                continue;
-            var frame = child.AsObject<ConquerorsTroopFrame>();
-            if (frame is { IsEmpty: false } && frame.TroopType is { } type && frame.Count is > 0 and <= MaxCount)
-                return (type.Key, frame.Count);
+            }
         }
 
         return null;
